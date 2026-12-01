@@ -1,4 +1,4 @@
-import { StockData, TimeFrame, getVietnamTodayDateStr } from '../types/screener';
+import { StockData, ChartTimeFrame, isIntradayTimeFrame, getVietnamTodayDateStr } from '../types/screener';
 import {
   loadCachedSymbolOhlcv,
   saveCachedSymbolOhlcv,
@@ -67,7 +67,7 @@ export interface FullTechnicalChartData {
   name: string;
   exchange: string;
   industry: string;
-  timeframe: TimeFrame;
+  timeframe: ChartTimeFrame;
   source: 'LIVE_VNDIRECT' | 'LOCAL_HISTORY';
   points: ComputedChartPoint[];
   vnindexPrice: number;
@@ -75,13 +75,31 @@ export interface FullTechnicalChartData {
   vnindexChangePct: number;
 }
 
-// Cache for live + extended multi-year VNDirect OHLCV responses per symbol
+type VnDirectResolution = '5' | '15' | '30' | '60' | 'D';
+
+const INTRADAY_TIMEFRAME_CONFIG: Record<
+  '5m' | '15m' | '30m' | '1H',
+  { resolution: VnDirectResolution; lookbackDays: number; minCandles: number }
+> = {
+  '5m': { resolution: '5', lookbackDays: 30, minCandles: 5 },
+  '15m': { resolution: '15', lookbackDays: 60, minCandles: 5 },
+  '30m': { resolution: '30', lookbackDays: 120, minCandles: 5 },
+  '1H': { resolution: '60', lookbackDays: 180, minCandles: 5 }
+};
+
+// Cache for live + extended multi-year VNDirect Daily OHLCV responses per symbol
 const liveOhlcvCache = new Map<string, OhlcvCandle[]>();
 const symbolYearsLoadedCache = new Map<string, number>();
 const symbolLastRealtimeFetchTime = new Map<string, string>();
 let liveVnindexCandlesCache: OhlcvCandle[] | null = null;
 let lastVnindexFetchMs = 0;
 let activePriorityAbortController: AbortController | null = null;
+
+// Isolated RAM cache for intraday timeframes (5m, 15m, 30m, 1H) — never pollutes Daily IndexedDB Delta Cache
+const intradayOhlcvCache = new Map<string, OhlcvCandle[]>();
+const intradayLastRealtimeFetchTime = new Map<string, string>();
+const intradayVnindexCache = new Map<string, OhlcvCandle[]>();
+const intradayVnindexLastFetchMs = new Map<string, number>();
 
 const symbolExtendInFlight = new Map<
   string,
@@ -95,14 +113,46 @@ export function getSymbolYearsLoaded(symbol: string): number {
   return symbolYearsLoadedCache.get(upper) ?? 1;
 }
 
-export function getSymbolLastRealtimeFetchTime(symbol: string): string | null {
+export function getSymbolLastRealtimeFetchTime(
+  symbol: string,
+  timeframe: ChartTimeFrame = '1D'
+): string | null {
   const upper = symbol.trim().toUpperCase();
+  if (isIntradayTimeFrame(timeframe)) {
+    return intradayLastRealtimeFetchTime.get(`${upper}::${timeframe}`) ?? null;
+  }
   return symbolLastRealtimeFetchTime.get(upper) ?? null;
 }
 
-// Normalize, deduplicate, sort ascending, and assign multi-year aware month labels
-function normalizeAndLabelCandles(rawCandles: OhlcvCandle[]): OhlcvCandle[] {
+// Normalize, deduplicate, sort ascending, and assign multi-year / intraday axis labels
+function normalizeAndLabelCandles(
+  rawCandles: OhlcvCandle[],
+  isIntraday: boolean = false
+): OhlcvCandle[] {
   if (rawCandles.length === 0) return [];
+
+  if (isIntraday) {
+    const byTs = new Map<number, OhlcvCandle>();
+    for (const c of rawCandles) {
+      byTs.set(c.timestamp, c);
+    }
+    const sorted = Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
+
+    let prevDayKey = '';
+    for (let i = 0; i < sorted.length; i++) {
+      const dayKey = sorted[i].dateStr.slice(0, 10); // YYYY-MM-DD
+      const dd = dayKey.slice(8, 10);
+      const mm = dayKey.slice(5, 7);
+      if (dayKey !== prevDayKey) {
+        sorted[i].monthLabel = `${dd}/${mm}`;
+        prevDayKey = dayKey;
+      } else {
+        sorted[i].monthLabel = undefined;
+      }
+    }
+    return sorted;
+  }
+
   const byDate = new Map<string, OhlcvCandle>();
   for (const c of rawCandles) {
     byDate.set(c.dateStr, c);
@@ -385,9 +435,18 @@ export function resolveStockOrMarketIndex(
   };
 }
 
-// Convert real DeltaCache candles (from RAM Delta Cache) into OhlcvCandle[] when available
-export function getImmediateCachedOhlcvForStock(stock: StockData): OhlcvCandle[] | null {
+// Convert real DeltaCache candles (from RAM Delta Cache) or Intraday RAM Cache into OhlcvCandle[] when available
+export function getImmediateCachedOhlcvForStock(
+  stock: StockData,
+  timeframe: ChartTimeFrame = '1D'
+): OhlcvCandle[] | null {
   const upper = stock.symbol.trim().toUpperCase();
+
+  if (isIntradayTimeFrame(timeframe)) {
+    const intradayCached = intradayOhlcvCache.get(`${upper}::${timeframe}`);
+    return intradayCached && intradayCached.length >= 2 ? intradayCached : null;
+  }
+
   const memLive = liveOhlcvCache.get(upper);
   if (memLive && memLive.length >= 25) {
     return memLive;
@@ -538,6 +597,7 @@ function normalizeChartPrice(val: any, isMarketIndex: boolean, fallback = 0): nu
 }
 
 // Low-level helper to fetch a specific [fromSec, toSec] window from VNDirect dchart API
+// Supports Daily ('D') as well as Intraday ('5', '15', '30', '60').
 // Note: No custom headers so dchart-api text/plain responses never trigger preflight or 406 errors.
 async function fetchOhlcvWindowFromVNDirect(
   symbol: string,
@@ -545,14 +605,16 @@ async function fetchOhlcvWindowFromVNDirect(
   toSec: number,
   timeoutMs: number = 2800,
   minCandles: number = 3,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  resolution: VnDirectResolution = 'D'
 ): Promise<OhlcvCandle[] | null> {
   const upper = symbol.trim().toUpperCase();
   const apiSymbol = VNDIRECT_SYMBOL_MAP[upper] || upper;
   const isMarketIndex = Boolean(VNDIRECT_SYMBOL_MAP[upper]);
-  const directUrl = `https://dchart-api.vndirect.com.vn/dchart/history?resolution=D&symbol=${encodeURIComponent(
-    apiSymbol
-  )}&from=${fromSec}&to=${toSec}`;
+  const isIntraday = resolution !== 'D';
+  const directUrl = `https://dchart-api.vndirect.com.vn/dchart/history?resolution=${encodeURIComponent(
+    resolution
+  )}&symbol=${encodeURIComponent(apiSymbol)}&from=${fromSec}&to=${toSec}`;
 
   const perAttemptMs = Math.max(1100, Math.floor(timeoutMs / 2));
   const candidateUrls = [
@@ -589,6 +651,8 @@ async function fetchOhlcvWindowFromVNDirect(
           const yyyy = dt.getUTCFullYear();
           const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
           const dd = String(dt.getUTCDate()).padStart(2, '0');
+          const hh = String(dt.getUTCHours()).padStart(2, '0');
+          const mi = String(dt.getUTCMinutes()).padStart(2, '0');
 
           const c = normalizeChartPrice(data.c[i], isMarketIndex);
           if (c <= 0) continue;
@@ -598,18 +662,18 @@ async function fetchOhlcvWindowFromVNDirect(
 
           candles.push({
             timestamp: ts,
-            dateStr: `${yyyy}-${mm}-${dd}`,
-            shortDate: `${dd}/${mm}`,
+            dateStr: isIntraday ? `${yyyy}-${mm}-${dd} ${hh}:${mi}` : `${yyyy}-${mm}-${dd}`,
+            shortDate: isIntraday ? `${dd}/${mm} ${hh}:${mi}` : `${dd}/${mm}`,
             open: o,
             high: h,
             low: l,
             close: c,
-            volume: Math.max(0, Math.round(Number(data.v?.[i] ?? 100000)))
+            volume: Math.max(0, Math.round(Number(data.v?.[i] ?? 0)))
           });
         }
 
         if (candles.length >= minCandles) {
-          return normalizeAndLabelCandles(candles);
+          return normalizeAndLabelCandles(candles, isIntraday);
         }
       }
     } catch {
@@ -695,27 +759,31 @@ function synthesizePriorOneYearOhlcv(
 
 export interface LiveChartFetchOptions {
   /**
+   * Khung thời gian biểu đồ cần tải (5m, 15m, 30m, 1H, 1D, 1W, 1M).
+   */
+  timeframe?: ChartTimeFrame;
+  /**
    * Nếu true (mặc định khi user bấm chọn mã xem biểu đồ), luôn ưu tiên gọi trực tiếp
-   * API VNDirect cho mã đang chọn để cập nhật cây nến T0 và lịch sử realtime mới nhất.
+   * API VNDirect cho mã đang chọn để cập nhật cây nến đang chạy và lịch sử realtime mới nhất.
    */
   forceRealtimeRefresh?: boolean;
   /**
-   * Nếu true (mặc định), tạm nhường băng thông từ quá trình đồng bộ theo lô (36 lô)
+   * Nếu true (mặc định), tạm nhường băng thông từ quá trình đồng bộ theo lô
    * cho đến khi mã biểu đồ đang chọn tải xong rồi mới cho đồng bộ lô chạy tiếp.
    */
   preemptBatchSync?: boolean;
   /**
-   * Callback đẩy ngược dữ liệu StockData đã cập nhật realtime về bảng lọc và state của App.
+   * Callback đẩy ngược dữ liệu StockData đã cập nhật realtime về bảng lọc và state của App (chỉ chạy ở khung Ngày trở lên).
    */
   onRealtimeStockUpdated?: (updatedStock: StockData) => void;
 }
 
 /**
  * Ưu tiên tải dữ liệu Realtime OHLCV cho đúng 1 mã đang được chọn xem trên Biểu đồ Kỹ thuật:
- * - Tạm dừng ngay quá trình đồng bộ theo lô (36 lô) qua `beginChartPriority(upper)` để nhường 100% băng thông cho đúng 1 mã biểu đồ này.
- * - Nếu người dùng đổi/gõ mã khác liên tục, tự động hủy (abort) request cũ để mã mới nhất load ngay lập tức.
- * - Đồng bộ ngược ngay vào RAM Delta Cache + IndexedDB (`stock_delta_cache_v3`) và state `stocks` của App.
- * - Ngay khi mã biểu đồ hoàn tất, tự động giải phóng khóa ưu tiên (`releasePriority()`) để quá trình đồng bộ theo lô chạy tiếp đúng vị trí đang dở!
+ * - Hỗ trợ đầy đủ cả khung nội phiên (5m, 15m, 30m, 1H) lẫn khung Ngày/Tuần/Tháng (1D, 1W, 1M).
+ * - Tạm dừng ngay quá trình đồng bộ theo lô qua `beginChartPriority(upper)` để nhường 100% băng thông cho mã biểu đồ.
+ * - Nếu người dùng đổi/gõ mã hoặc đổi khung liên tục, tự động hủy (abort) request cũ.
+ * - Dữ liệu nội phiên được cách ly hoàn toàn trong RAM (`intradayOhlcvCache`), không ghi đè vào Cache Ngày (`stock_delta_cache_v3`).
  */
 export async function fetchLiveOhlcvFromVNDirect(
   symbol: string,
@@ -724,12 +792,104 @@ export async function fetchLiveOhlcvFromVNDirect(
   options?: LiveChartFetchOptions
 ): Promise<OhlcvCandle[] | null> {
   const upper = symbol.trim().toUpperCase();
+  const targetTimeframe: ChartTimeFrame = options?.timeframe || '1D';
   const forceRealtime = options?.forceRealtimeRefresh !== false;
   const shouldPreempt = options?.preemptBatchSync !== false;
   const isMarketIndex =
     Boolean(VNDIRECT_SYMBOL_MAP[upper]) ||
     MARKET_INDEX_STOCKS.some((m) => m.symbol === upper);
 
+  // =========================================================================
+  // NHÁNH NỘI PHIÊN (5m, 15m, 30m, 1H): Tải trực tiếp từ VNDirect dchart-api
+  // =========================================================================
+  if (isIntradayTimeFrame(targetTimeframe)) {
+    const cacheKey = `${upper}::${targetTimeframe}`;
+    const existingIntraday = intradayOhlcvCache.get(cacheKey) || null;
+    if (!forceRealtime && existingIntraday && existingIntraday.length >= 5) {
+      return existingIntraday;
+    }
+
+    if (activePriorityAbortController) {
+      activePriorityAbortController.abort();
+    }
+    const currentAbortController = new AbortController();
+    activePriorityAbortController = currentAbortController;
+
+    const releasePriority = shouldPreempt
+      ? beginChartPriority(`${upper}_${targetTimeframe}`, Math.max(6000, timeoutMs * 2 + 1500))
+      : () => {};
+
+    try {
+      const cfg = INTRADAY_TIMEFRAME_CONFIG[targetTimeframe];
+      const nowSec = Math.floor(Date.now() / 1000);
+      const fromSec = nowSec - 86400 * cfg.lookbackDays;
+
+      const lastVniMs = intradayVnindexLastFetchMs.get(targetTimeframe) || 0;
+      const needVnindexRefresh =
+        upper !== 'VNINDEX' &&
+        (!intradayVnindexCache.has(targetTimeframe) || Date.now() - lastVniMs > 20_000);
+
+      const [freshCandles, freshVnindex] = await Promise.all([
+        fetchOhlcvWindowFromVNDirect(
+          upper,
+          fromSec,
+          nowSec,
+          timeoutMs,
+          cfg.minCandles,
+          currentAbortController.signal,
+          cfg.resolution
+        ),
+        needVnindexRefresh
+          ? fetchOhlcvWindowFromVNDirect(
+              'VNINDEX',
+              fromSec,
+              nowSec,
+              2400,
+              cfg.minCandles,
+              currentAbortController.signal,
+              cfg.resolution
+            )
+          : Promise.resolve(null)
+      ]);
+
+      if (currentAbortController.signal.aborted) {
+        return null;
+      }
+
+      if (freshVnindex && freshVnindex.length >= cfg.minCandles) {
+        intradayVnindexCache.set(targetTimeframe, freshVnindex);
+        intradayVnindexLastFetchMs.set(targetTimeframe, Date.now());
+      }
+
+      if (freshCandles && freshCandles.length >= cfg.minCandles) {
+        intradayOhlcvCache.set(cacheKey, freshCandles);
+        intradayLastRealtimeFetchTime.set(
+          cacheKey,
+          new Date().toLocaleTimeString('vi-VN', { hour12: false })
+        );
+        if (upper === 'VNINDEX') {
+          intradayVnindexCache.set(targetTimeframe, freshCandles);
+          intradayVnindexLastFetchMs.set(targetTimeframe, Date.now());
+        }
+        return freshCandles;
+      }
+
+      // Nếu mạng gián đoạn hoặc mã ít thanh khoản không có nến phút, giữ lại cache RAM cũ nếu có
+      if (existingIntraday && existingIntraday.length >= 2) {
+        return existingIntraday;
+      }
+      return null;
+    } finally {
+      if (activePriorityAbortController === currentAbortController) {
+        activePriorityAbortController = null;
+      }
+      releasePriority();
+    }
+  }
+
+  // =========================================================================
+  // NHÁNH NGÀY / TUẦN / THÁNG (1D, 1W, 1M): Giữ nguyên luồng Daily + IndexedDB
+  // =========================================================================
   // 1. Nạp lịch sử đã lưu trong RAM hoặc IndexedDB (để giữ lại các năm quá khứ nếu đã kéo mở rộng > 1 năm)
   let baseCached: OhlcvCandle[] | null = liveOhlcvCache.get(upper) || null;
   let estYears = symbolYearsLoadedCache.get(upper) || 1;
@@ -737,7 +897,7 @@ export async function fetchLiveOhlcvFromVNDirect(
   if (!baseCached) {
     const cachedRecord = await loadCachedSymbolOhlcv(upper);
     if (cachedRecord && cachedRecord.candles.length >= 25) {
-      baseCached = normalizeAndLabelCandles(cachedRecord.candles);
+      baseCached = normalizeAndLabelCandles(cachedRecord.candles, false);
       estYears = Math.max(
         1,
         cachedRecord.yearsLoaded || Math.round(baseCached.length / 250)
@@ -944,14 +1104,27 @@ export async function extendSymbolHistoryByOneYear(
   }
 }
 
-// Aggregate Daily candles into Weekly candles when timeframe === '1W'
+// Aggregate Daily candles into true calendar Weekly candles (Mon-Fri) when timeframe === '1W'
 function aggregateWeeklyCandles(daily: OhlcvCandle[]): OhlcvCandle[] {
   if (daily.length === 0) return [];
   const weekly: OhlcvCandle[] = [];
-  const chunkSize = 5;
+  let bucketKey = '';
+  let bucket: OhlcvCandle[] = [];
 
-  for (let i = 0; i < daily.length; i += chunkSize) {
-    const slice = daily.slice(i, i + chunkSize);
+  const getWeekKey = (dateStr: string): string => {
+    const d = new Date(`${dateStr.slice(0, 10)}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return dateStr.slice(0, 10);
+    // Shift to Monday of the same week
+    const day = d.getUTCDay();
+    const diffToMon = (day + 6) % 7;
+    d.setUTCDate(d.getUTCDate() - diffToMon);
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(
+      d.getUTCDate()
+    ).padStart(2, '0')}`;
+  };
+
+  const flushBucket = (slice: OhlcvCandle[]) => {
+    if (slice.length === 0) return;
     const first = slice[0];
     const last = slice[slice.length - 1];
     let high = first.high;
@@ -977,9 +1150,74 @@ function aggregateWeeklyCandles(daily: OhlcvCandle[]): OhlcvCandle[] {
       close: last.close,
       volume: vol
     });
+  };
+
+  for (const c of daily) {
+    const wk = getWeekKey(c.dateStr);
+    if (wk !== bucketKey) {
+      flushBucket(bucket);
+      bucketKey = wk;
+      bucket = [c];
+    } else {
+      bucket.push(c);
+    }
   }
+  flushBucket(bucket);
 
   return weekly;
+}
+
+// Aggregate Daily candles into true calendar Monthly candles (YYYY-MM) when timeframe === '1M'
+function aggregateMonthlyCandles(daily: OhlcvCandle[]): OhlcvCandle[] {
+  if (daily.length === 0) return [];
+  const monthly: OhlcvCandle[] = [];
+  let bucketKey = '';
+  let bucket: OhlcvCandle[] = [];
+
+  const flushBucket = (slice: OhlcvCandle[]) => {
+    if (slice.length === 0) return;
+    const first = slice[0];
+    const last = slice[slice.length - 1];
+    let high = first.high;
+    let low = first.low;
+    let vol = 0;
+
+    for (const c of slice) {
+      if (c.high > high) high = c.high;
+      if (c.low < low) low = c.low;
+      vol += c.volume;
+    }
+
+    const yyyy = last.dateStr.slice(0, 4);
+    const mm = Number(last.dateStr.slice(5, 7));
+    const monthLabel = mm === 1 ? `Năm ${yyyy}` : `Thg ${mm}/${yyyy.slice(2)}`;
+
+    monthly.push({
+      timestamp: last.timestamp,
+      dateStr: last.dateStr,
+      shortDate: `${String(mm).padStart(2, '0')}/${yyyy.slice(2)}`,
+      monthLabel,
+      open: first.open,
+      high,
+      low,
+      close: last.close,
+      volume: vol
+    });
+  };
+
+  for (const c of daily) {
+    const mk = c.dateStr.slice(0, 7); // YYYY-MM
+    if (mk !== bucketKey) {
+      flushBucket(bucket);
+      bucketKey = mk;
+      bucket = [c];
+    } else {
+      bucket.push(c);
+    }
+  }
+  flushBucket(bucket);
+
+  return monthly;
 }
 
 // Helper: Simple Moving Average series
@@ -1045,16 +1283,53 @@ function calcRsiSeries(closes: number[], period: number): number[] {
   return rsi;
 }
 
-// Build live or fallback VNINDEX series aligned with the stock's dates
-function buildAlignedVnindexCandles(baseCandles: OhlcvCandle[]): OhlcvCandle[] {
+// Build live or fallback VNINDEX series aligned with the stock's timestamps (Intraday) or dates (Daily/Weekly/Monthly)
+function buildAlignedVnindexCandles(
+  baseCandles: OhlcvCandle[],
+  timeframe: ChartTimeFrame = '1D'
+): OhlcvCandle[] {
   const len = baseCandles.length;
+  if (len === 0) return [];
   const out: OhlcvCandle[] = new Array(len);
 
-  const realVni = liveVnindexCandlesCache || liveOhlcvCache.get('VNINDEX') || null;
+  if (isIntradayTimeFrame(timeframe)) {
+    const realIntradayVni = intradayVnindexCache.get(timeframe) || null;
+    if (realIntradayVni && realIntradayVni.length > 0) {
+      // O(N) two-pointer alignment by timestamp (exact match or closest prior intraday VNINDEX bar)
+      let vIdx = 0;
+      const vLen = realIntradayVni.length;
+      for (let i = 0; i < len; i++) {
+        const targetTs = baseCandles[i].timestamp;
+        while (vIdx + 1 < vLen && realIntradayVni[vIdx + 1].timestamp <= targetTs) {
+          vIdx++;
+        }
+        const matched = realIntradayVni[vIdx];
+        out[i] = {
+          ...baseCandles[i],
+          open: matched.open,
+          high: matched.high,
+          low: matched.low,
+          close: matched.close
+        };
+      }
+      return out;
+    }
+  }
+
+  const rawRealVni = liveVnindexCandlesCache || liveOhlcvCache.get('VNINDEX') || null;
+  const realVni =
+    rawRealVni && rawRealVni.length > 0
+      ? timeframe === '1W'
+        ? aggregateWeeklyCandles(rawRealVni)
+        : timeframe === '1M'
+        ? aggregateMonthlyCandles(rawRealVni)
+        : rawRealVni
+      : null;
+
   const realVniByDate = new Map<string, OhlcvCandle>();
   if (realVni && realVni.length > 0) {
     for (const vc of realVni) {
-      realVniByDate.set(vc.dateStr, vc);
+      realVniByDate.set(vc.dateStr.slice(0, 10), vc);
     }
   }
 
@@ -1066,7 +1341,7 @@ function buildAlignedVnindexCandles(baseCandles: OhlcvCandle[]): OhlcvCandle[] {
   closes[len - 1] = curr;
 
   for (let i = len - 2; i >= 0; i--) {
-    const exactReal = realVniByDate.get(baseCandles[i].dateStr);
+    const exactReal = realVniByDate.get(baseCandles[i].dateStr.slice(0, 10));
     if (exactReal) {
       curr = exactReal.close;
       closes[i] = curr;
@@ -1083,7 +1358,8 @@ function buildAlignedVnindexCandles(baseCandles: OhlcvCandle[]): OhlcvCandle[] {
     realVni && realVni.length > 0 ? realVni[0] : null;
 
   for (let i = 0; i < len; i++) {
-    const exactReal = realVniByDate.get(baseCandles[i].dateStr);
+    const dayKey = baseCandles[i].dateStr.slice(0, 10);
+    const exactReal = realVniByDate.get(dayKey);
     if (exactReal) {
       lastMatchedReal = exactReal;
       out[i] = {
@@ -1096,11 +1372,11 @@ function buildAlignedVnindexCandles(baseCandles: OhlcvCandle[]): OhlcvCandle[] {
       continue;
     }
 
-    // If within the date range of realVni (e.g. weekly aggregation or holiday alignment), use closest prior real VNINDEX candle
+    // If within the date range of realVni (e.g. weekly/monthly aggregation or holiday alignment), use closest prior real VNINDEX candle
     if (
       realVni &&
       realVni.length > 0 &&
-      baseCandles[i].dateStr >= realVni[0].dateStr &&
+      dayKey >= realVni[0].dateStr.slice(0, 10) &&
       lastMatchedReal
     ) {
       out[i] = {
@@ -1132,14 +1408,29 @@ function buildAlignedVnindexCandles(baseCandles: OhlcvCandle[]): OhlcvCandle[] {
   return out;
 }
 
-// Compute all 7 Fialda panes for a stock
+// Compute all 7 Fialda panes for a stock across any ChartTimeFrame (5m, 15m, 30m, 1H, 1D, 1W, 1M)
 export function computeFullTechnicalChart(
   stock: StockData,
-  timeframe: TimeFrame = '1D',
+  timeframe: ChartTimeFrame = '1D',
   liveCandles?: OhlcvCandle[] | null
 ): FullTechnicalChartData {
-  const rawDaily = liveCandles && liveCandles.length >= 25 ? liveCandles : buildOhlcvFromStock(stock);
-  const candles = timeframe === '1W' ? aggregateWeeklyCandles(rawDaily) : rawDaily;
+  const isIntraday = isIntradayTimeFrame(timeframe);
+  const hasLiveIntraday = isIntraday && Boolean(liveCandles && liveCandles.length >= 2);
+  const hasLiveDaily = !isIntraday && Boolean(liveCandles && liveCandles.length >= 25);
+
+  let candles: OhlcvCandle[];
+  if (isIntraday) {
+    candles = hasLiveIntraday ? (liveCandles as OhlcvCandle[]) : buildOhlcvFromStock(stock);
+  } else {
+    const rawDaily = hasLiveDaily ? (liveCandles as OhlcvCandle[]) : buildOhlcvFromStock(stock);
+    candles =
+      timeframe === '1W'
+        ? aggregateWeeklyCandles(rawDaily)
+        : timeframe === '1M'
+        ? aggregateMonthlyCandles(rawDaily)
+        : rawDaily;
+  }
+
   const len = candles.length;
   const closes = candles.map((c) => c.close);
   const highs = candles.map((c) => c.high);
@@ -1214,8 +1505,8 @@ export function computeFullTechnicalChart(
   }
   const bankerMa10 = calcSMA(bankerArr, 10).map((v) => v ?? 0);
 
-  // 7. VNINDEX aligned series
-  const vnCandles = buildAlignedVnindexCandles(candles);
+  // 7. VNINDEX aligned series (matches intraday timestamps or daily/weekly/monthly dates)
+  const vnCandles = buildAlignedVnindexCandles(candles, timeframe);
 
   const isMarketIndex = MARKET_INDEX_STOCKS.some((m) => m.symbol === stock.symbol);
   const stockRs52 = stock.rs_52w ?? 75;
@@ -1353,7 +1644,7 @@ export function computeFullTechnicalChart(
     exchange: stock.exchange,
     industry: stock.industry,
     timeframe,
-    source: liveCandles && liveCandles.length >= 25 ? 'LIVE_VNDIRECT' : 'LOCAL_HISTORY',
+    source: hasLiveIntraday || hasLiveDaily ? 'LIVE_VNDIRECT' : 'LOCAL_HISTORY',
     points,
     vnindexPrice: lastVn.close,
     vnindexChange: vnChange,

@@ -2,6 +2,12 @@ export type ExchangeType = 'HOSE' | 'HNX' | 'UPCOM';
 
 export type TimeFrame = '1D' | '1W';
 
+export type ChartTimeFrame = '5m' | '15m' | '30m' | '1H' | '1D' | '1W' | '1M';
+
+export function isIntradayTimeFrame(tf: ChartTimeFrame): tf is '5m' | '15m' | '30m' | '1H' {
+  return tf === '5m' || tf === '15m' || tf === '30m' || tf === '1H';
+}
+
 export type MaType = 'SMA' | 'EMA';
 
 export type MaOperator = '>' | '>=' | '<' | '<=' | 'CROSS_ABOVE' | 'CROSS_BELOW';

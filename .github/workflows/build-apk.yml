@@ -30,23 +30,43 @@ jobs:
 
       - name: 2. Configure Pre-installed Java JDK 21 & Node.js
         run: |
-          if [ -d "/usr/lib/jvm/temurin-21-jdk-amd64" ]; then
-            echo "JAVA_HOME=/usr/lib/jvm/temurin-21-jdk-amd64" >> "$GITHUB_ENV"
-            echo "/usr/lib/jvm/temurin-21-jdk-amd64/bin" >> "$GITHUB_PATH"
+          JDK21_DIR=""
+          if [ -n "${JAVA_HOME_21_X64:-}" ] && [ -d "${JAVA_HOME_21_X64}" ]; then
+            JDK21_DIR="${JAVA_HOME_21_X64}"
+          elif [ -d "/usr/lib/jvm/temurin-21-jdk-amd64" ]; then
+            JDK21_DIR="/usr/lib/jvm/temurin-21-jdk-amd64"
+          else
+            JDK21_DIR=$(find /usr/lib/jvm -maxdepth 1 -type d -name "*21*" | head -n 1 || true)
           fi
+          if [ -n "$JDK21_DIR" ]; then
+            echo "JAVA_HOME=$JDK21_DIR" >> "$GITHUB_ENV"
+            echo "$JDK21_DIR/bin" >> "$GITHUB_PATH"
+            export JAVA_HOME="$JDK21_DIR"
+            export PATH="$JDK21_DIR/bin:$PATH"
+          fi
+          echo "Using JAVA_HOME=${JAVA_HOME:-unset}"
           java -version
           node -v
           npm -v
 
       - name: 3. Accept Android SDK Licenses & Install SDK 36
         run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses 2>/dev/null || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" 2>/dev/null || true
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
+          SDKMANAGER=$(find "$ANDROID_SDK" -name "sdkmanager" 2>/dev/null | head -n 1 || true)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "❌ Không tìm thấy sdkmanager trong $ANDROID_SDK"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0"
 
-      - name: 4. Install NPM Dependencies & Capacitor Android
+      - name: 4. Install NPM Dependencies & Pin Verified Capacitor 8.6.2
         run: |
           npm install --legacy-peer-deps
-          npm install --no-save --legacy-peer-deps @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8
+          npm install --no-save --legacy-peer-deps @capacitor/core@8.6.2 @capacitor/cli@8.6.2 @capacitor/android@8.6.2
 
       - name: 5. Build Web Assets (Vite)
         run: |
@@ -67,24 +87,50 @@ jobs:
           sed -i "s/versionName \"1.0\"/versionName \"${VER_NAME}\"/g" android/app/build.gradle
           echo "✅ Đã cập nhật versionCode=${VER_CODE}, versionName=${VER_NAME}"
 
-      - name: 7. Build APK & Sign with Fixed PKCS#8 Key via apksigner
+      - name: 7. Build APK, Zipalign & Sign with Fixed PKCS#8 Key via apksigner
         run: |
+          set -euo pipefail
           cd android
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          ./gradlew assembleDebug --no-daemon --stacktrace --warning-mode=summary
           cd ..
+
           mkdir -p release-apks
-          find android/app/build/outputs/apk/debug -name "*.apk" -exec cp {} release-apks/fialda-quant-screener-debug.apk \;
+          RAW_APK=$(find android/app/build/outputs/apk/debug -maxdepth 2 -name "*.apk" | head -n 1 || true)
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "❌ Không tìm thấy file APK đầu ra sau Gradle build"
+            exit 1
+          fi
+          echo "Found raw APK: $RAW_APK"
+
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ZIPALIGN=$(find "$ANDROID_SDK/build-tools" -name "zipalign" | sort -V | tail -n 1 || true)
+          APKSIGNER=$(find "$ANDROID_SDK/build-tools" -name "apksigner" | sort -V | tail -n 1 || true)
+          if [ -z "$APKSIGNER" ]; then
+            echo "❌ Không tìm thấy apksigner trong $ANDROID_SDK/build-tools"
+            exit 1
+          fi
+
+          OUT_APK="release-apks/fialda-quant-screener-debug.apk"
+          if [ -n "$ZIPALIGN" ]; then
+            echo "Using zipalign: $ZIPALIGN"
+            "$ZIPALIGN" -p -f 4 "$RAW_APK" "$OUT_APK"
+          else
+            cp "$RAW_APK" "$OUT_APK"
+          fi
 
           # Ký trực tiếp bằng cặp khóa cố định PKCS#8 (.pk8) + X.509 (.x509.pem) qua apksigner
-          # Không phụ thuộc định dạng Java KeyStore, đảm bảo 100% mọi bản build có cùng chữ ký SHA-256!
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          # Giữ cố định chữ ký SHA-256 để cài đè Update trực tiếp mọi phiên bản trên Android!
           echo "Using apksigner: $APKSIGNER"
           "$APKSIGNER" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
             --key android-keystore/fialda-signing.pk8 \
             --cert android-keystore/fialda-signing.x509.pem \
-            release-apks/fialda-quant-screener-debug.apk
+            "$OUT_APK"
 
-          "$APKSIGNER" verify --print-certs release-apks/fialda-quant-screener-debug.apk
+          rm -f release-apks/*.idsig
+          "$APKSIGNER" verify --print-certs "$OUT_APK"
           ls -lh release-apks/
 
       - name: 8. Publish APK to GitHub Releases via GitHub CLI

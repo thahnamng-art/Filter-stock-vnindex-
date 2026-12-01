@@ -41,7 +41,7 @@ import {
   SlidersHorizontal,
   ArrowUpDown
 } from 'lucide-react';
-import { StockData, TimeFrame } from '../types/screener';
+import { StockData, ChartTimeFrame, isIntradayTimeFrame } from '../types/screener';
 import {
   computeFullTechnicalChart,
   fetchLiveOhlcvFromVNDirect,
@@ -121,7 +121,8 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
   onRealtimeStockUpdated,
   priorityTriggerNonce = 0
 }) => {
-  const [timeframe, setTimeframe] = useState<TimeFrame>('1D');
+  const [timeframe, setTimeframe] = useState<ChartTimeFrame>('1D');
+  const isIntraday = isIntradayTimeFrame(timeframe);
   const [visibleBarsCount, setVisibleBarsCount] = useState<number>(75);
   // panOffset > 0: viewing past history; panOffset < 0: leaving future blank space on the right
   const [panOffset, setPanOffset] = useState<number>(-6);
@@ -227,24 +228,30 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
   const [showBuySignals, setShowBuySignals] = useState<boolean>(true);
   const [showSellSignals, setShowSellSignals] = useState<boolean>(true);
 
-  // Live VNDirect OHLCV state + per-symbol multi-year local cache state
+  // Live VNDirect OHLCV state + per-symbol multi-year / intraday local cache state
   const [liveCandles, setLiveCandles] = useState<OhlcvCandle[] | null>(() =>
-    getImmediateCachedOhlcvForStock(selectedStock)
+    getImmediateCachedOhlcvForStock(selectedStock, '1D')
   );
   const [isLoadingLive, setIsLoadingLive] = useState<boolean>(false);
+  const [intradayNotice, setIntradayNotice] = useState<string | null>(null);
   const [yearsLoaded, setYearsLoaded] = useState<number>(1);
   const [isExtendingHistory, setIsExtendingHistory] = useState<boolean>(false);
   const [lastRealtimeFetchTime, setLastRealtimeFetchTime] = useState<string | null>(() =>
-    getSymbolLastRealtimeFetchTime(selectedStock.symbol)
+    getSymbolLastRealtimeFetchTime(selectedStock.symbol, '1D')
   );
   const lastAutoExtendTotalRef = useRef<number>(0);
   const selectedStockRef = useRef<StockData>(selectedStock);
   selectedStockRef.current = selectedStock;
+  const timeframeRef = useRef<ChartTimeFrame>(timeframe);
+  timeframeRef.current = timeframe;
   const onRealtimeStockUpdatedRef = useRef(onRealtimeStockUpdated);
   onRealtimeStockUpdatedRef.current = onRealtimeStockUpdated;
 
-  // Hàm ưu tiên tải mới dữ liệu Realtime từ VNDirect cho riêng mã đang được chọn
-  const triggerPriorityRealtimeSymbolRefresh = async (targetStock: StockData) => {
+  // Hàm ưu tiên tải mới dữ liệu Realtime từ VNDirect cho riêng mã & khung thời gian đang được chọn
+  const triggerPriorityRealtimeSymbolRefresh = async (
+    targetStock: StockData,
+    targetTf: ChartTimeFrame = timeframeRef.current
+  ) => {
     setIsLoadingLive(true);
     try {
       const candles = await fetchLiveOhlcvFromVNDirect(
@@ -252,53 +259,68 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
         2800,
         targetStock,
         {
+          timeframe: targetTf,
           forceRealtimeRefresh: true,
           onRealtimeStockUpdated: (updated) => {
             onRealtimeStockUpdatedRef.current?.(updated);
           }
         }
       );
-      if (selectedStockRef.current.symbol === targetStock.symbol && candles) {
-        setLiveCandles([...candles]);
+      if (
+        selectedStockRef.current.symbol === targetStock.symbol &&
+        timeframeRef.current === targetTf
+      ) {
+        if (candles && candles.length > 0) {
+          setLiveCandles([...candles]);
+          setIntradayNotice(null);
+        } else if (isIntradayTimeFrame(targetTf)) {
+          setIntradayNotice(`Mã ${targetStock.symbol} chưa có đủ giao dịch khung ${targetTf} trên VNDirect`);
+        }
         setYearsLoaded(getSymbolYearsLoaded(targetStock.symbol));
-        setLastRealtimeFetchTime(getSymbolLastRealtimeFetchTime(targetStock.symbol));
+        setLastRealtimeFetchTime(getSymbolLastRealtimeFetchTime(targetStock.symbol, targetTf));
       }
     } finally {
-      if (selectedStockRef.current.symbol === targetStock.symbol) {
+      if (
+        selectedStockRef.current.symbol === targetStock.symbol &&
+        timeframeRef.current === targetTf
+      ) {
         setIsLoadingLive(false);
       }
     }
   };
 
-  const prevPrioritySymbolRef = useRef<string>(selectedStock.symbol);
+  const prevPriorityKeyRef = useRef<string>(`${selectedStock.symbol}::${timeframe}`);
 
-  // Khi user chuyển sang mục Biểu đồ, click chọn mã, hoặc gõ đổi sang mã khác:
-  // 1) Nạp tức thì cache đang có trên RAM của đúng mã đó (0ms, không bị giữ nến của mã cũ)
-  // 2) BẬT CHẾ ĐỘ ƯU TIÊN -> Tạm dừng quá trình đồng bộ theo lô để tải Realtime mới nhất cho đúng 1 mã đang chọn
-  // 3) Sau khi mã biểu đồ hoàn tất -> Tự động cập nhật RAM/IndexedDB + Bảng lọc và để quá trình đồng bộ theo lô chạy tiếp!
+  // Khi user chuyển sang mục Biểu đồ, đổi mã CP, hoặc đổi khung thời gian (5m, 15m, 30m, 1H, 1D, 1W, 1M):
+  // 1) Nạp tức thì cache RAM của cặp (Symbol, Timeframe) để hiển thị trong 0ms
+  // 2) BẬT CHẾ ĐỘ ƯU TIÊN -> Tạm dừng đồng bộ theo lô để tải Realtime mới nhất cho đúng 1 mã + khung đang chọn
+  // 3) Tự động làm mới Realtime mỗi 15 giây (5m/15m/30m) hoặc 30 giây (1H/1D/1W/1M)
   useEffect(() => {
     let cancelled = false;
-    const isSymbolChanged = prevPrioritySymbolRef.current !== selectedStock.symbol;
-    prevPrioritySymbolRef.current = selectedStock.symbol;
+    const currentKey = `${selectedStock.symbol}::${timeframe}`;
+    const isContextChanged = prevPriorityKeyRef.current !== currentKey;
+    prevPriorityKeyRef.current = currentKey;
 
-    if (isSymbolChanged) {
+    if (isContextChanged) {
       setPanOffset(-6);
       setPaneScales(DEFAULT_PANE_SCALES);
       setPaneHeightFactors(DEFAULT_PANE_HEIGHT_FACTORS);
       setPriceVerticalOffset(0);
       setHoverIndex(null);
       setIsExtendingHistory(false);
+      setIntradayNotice(null);
       lastAutoExtendTotalRef.current = 0;
 
-      // Hiển thị ngay nến thực đã có trong RAM Delta Cache (nếu có) trong lúc chờ request Realtime ưu tiên
-      const immediateCached = getImmediateCachedOhlcvForStock(selectedStock);
+      // Hiển thị ngay dữ liệu đã có trên RAM cho đúng mã & khung thời gian (0ms)
+      const immediateCached = getImmediateCachedOhlcvForStock(selectedStock, timeframe);
       setLiveCandles(immediateCached);
       setYearsLoaded(getSymbolYearsLoaded(selectedStock.symbol));
-      setLastRealtimeFetchTime(getSymbolLastRealtimeFetchTime(selectedStock.symbol));
+      setLastRealtimeFetchTime(getSymbolLastRealtimeFetchTime(selectedStock.symbol, timeframe));
     }
     setIsLoadingLive(true);
 
     fetchLiveOhlcvFromVNDirect(selectedStock.symbol, 2800, selectedStock, {
+      timeframe,
       forceRealtimeRefresh: true,
       preemptBatchSync: true,
       onRealtimeStockUpdated: (updated) => {
@@ -309,11 +331,16 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
     })
       .then((candles) => {
         if (!cancelled) {
-          if (candles) {
+          if (candles && candles.length > 0) {
             setLiveCandles([...candles]);
+            setIntradayNotice(null);
+          } else if (isIntradayTimeFrame(timeframe)) {
+            setIntradayNotice(
+              `Mã ${selectedStock.symbol} chưa có dữ liệu khớp lệnh khung ${timeframe} — hiển thị tạm dữ liệu gần nhất`
+            );
           }
           setYearsLoaded(getSymbolYearsLoaded(selectedStock.symbol));
-          setLastRealtimeFetchTime(getSymbolLastRealtimeFetchTime(selectedStock.symbol));
+          setLastRealtimeFetchTime(getSymbolLastRealtimeFetchTime(selectedStock.symbol, timeframe));
           setIsLoadingLive(false);
         }
       })
@@ -323,17 +350,19 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
         }
       });
 
-    // Tự động làm mới Realtime mỗi 30 giây riêng cho mã đang mở trên biểu đồ
+    // Tự động làm mới Realtime: 15 giây cho nến phút (5m/15m/30m), 30 giây cho khung 1H/1D/1W/1M
+    const refreshIntervalMs =
+      timeframe === '5m' || timeframe === '15m' || timeframe === '30m' ? 15_000 : 30_000;
     const realtimeTimer = window.setInterval(() => {
       if (cancelled) return;
-      void triggerPriorityRealtimeSymbolRefresh(selectedStockRef.current);
-    }, 30_000);
+      void triggerPriorityRealtimeSymbolRefresh(selectedStockRef.current, timeframeRef.current);
+    }, refreshIntervalMs);
 
     return () => {
       cancelled = true;
       window.clearInterval(realtimeTimer);
     };
-  }, [selectedStock.symbol, priorityTriggerNonce]);
+  }, [selectedStock.symbol, timeframe, priorityTriggerNonce]);
 
   // Compute full 7-pane chart data
   const chartData = useMemo(() => {
@@ -353,9 +382,9 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
     );
   }, [chartData.points.length]);
 
-  // On-demand +1 Year history loader for ONLY the active symbol (persisted to browser IndexedDB)
+  // On-demand +1 Year history loader for Daily/Weekly/Monthly modes ONLY (persisted to browser IndexedDB)
   const handleExtendOneMoreYear = async (panFurtherBars: number = 0) => {
-    if (isExtendingHistory || yearsLoaded >= MAX_CHART_HISTORY_YEARS) return;
+    if (isIntraday || isExtendingHistory || yearsLoaded >= MAX_CHART_HISTORY_YEARS) return;
     setIsExtendingHistory(true);
     try {
       const res = await extendSymbolHistoryByOneYear(selectedStock, 2800);
@@ -400,8 +429,9 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
     }
   }, [chartData.points, visibleBarsCount, panOffset]);
 
-  // Automatically load +1 year for this symbol when the user pans/scrolls near the oldest loaded bar
+  // Automatically load +1 year for this symbol when the user pans/scrolls near the oldest loaded bar (Daily/Weekly/Monthly only)
   useEffect(() => {
+    if (isIntraday) return;
     const total = chartData.points.length;
     if (
       panOffset > 15 &&
@@ -415,6 +445,7 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
       void handleExtendOneMoreYear(0);
     }
   }, [
+    isIntraday,
     panOffset,
     visibleStartIdx,
     chartData.points.length,
@@ -1218,16 +1249,41 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
   const toVnY = (v: number) =>
     Math.max(2, Math.min(vnH - 2, vnH - ((v - vnMin) / vnRange) * (vnH - 8) - 4));
 
-  // Month markers for bottom X-axis (positioned using totalSlots so they stay aligned with candles)
+  // Time axis markers for bottom X-axis (Day/Hour markers for Intraday, Month/Year markers for Daily+)
   const monthMarkers = useMemo(() => {
     const markers: { idx: number; label: string }[] = [];
+    const minSpacing = Math.max(8, Math.floor(visiblePoints.length / 6));
+
+    if (isIntraday) {
+      visiblePoints.forEach((p, idx) => {
+        if (p.monthLabel && (markers.length === 0 || idx - markers[markers.length - 1].idx >= minSpacing)) {
+          markers.push({ idx, label: p.monthLabel });
+        }
+      });
+
+      // When zoomed tightly into 1-2 days, fill evenly spaced HH:mm ticks so the intraday X-axis stays readable
+      if (markers.length < 3 && visiblePoints.length >= 6) {
+        const step = Math.max(4, Math.floor(visiblePoints.length / 5));
+        const combined = [...markers];
+        for (let i = step; i < visiblePoints.length - 2; i += step) {
+          const tooClose = combined.some((m) => Math.abs(m.idx - i) < Math.max(4, Math.floor(step * 0.6)));
+          if (!tooClose) {
+            const timePart = visiblePoints[i].dateStr.slice(11, 16) || visiblePoints[i].shortDate;
+            combined.push({ idx: i, label: timePart });
+          }
+        }
+        return combined.sort((a, b) => a.idx - b.idx);
+      }
+      return markers;
+    }
+
     visiblePoints.forEach((p, idx) => {
       if (p.monthLabel && (markers.length === 0 || idx - markers[markers.length - 1].idx >= 10)) {
         markers.push({ idx, label: p.monthLabel });
       }
     });
     return markers;
-  }, [visiblePoints]);
+  }, [visiblePoints, isIntraday]);
 
   const isAnyScaleModified =
     Object.values(paneScales).some((v) => Math.abs(v - 1.0) > 0.02) ||
@@ -1332,19 +1388,19 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
 
         {/* Center-Right: Timeframe options, Chart Styles, Candle Zoom, Indicators (fx), Fialda Side Tabs, Full Screen */}
         <div className="flex items-center divide-x divide-[#2a2e39] text-xs">
-          {/* Timeframe Selector (1D, 1W, 1M, 1H, 15m) */}
-          <div className="flex items-center gap-0.5 px-1.5">
-            {(['1D', '1W', '1M', '1H', '15m'] as TimeFrame[]).map((tf) => (
+          {/* Timeframe Selector (5m, 15m, 30m, 1H, 1D, 1W, 1M) */}
+          <div className="flex items-center gap-0.5 px-1.5 shrink-0">
+            {(['5m', '15m', '30m', '1H', '1D', '1W', '1M'] as ChartTimeFrame[]).map((tf) => (
               <button
                 key={tf}
                 type="button"
                 onClick={() => setTimeframe(tf)}
-                className={`px-2 py-0.5 rounded text-[11px] font-bold transition-colors ${
+                className={`px-2 py-1 rounded text-[11px] font-bold font-mono tabular-nums whitespace-nowrap shrink-0 transition-colors ${
                   timeframe === tf
-                    ? 'bg-purple-600 text-white'
+                    ? 'bg-purple-600 text-white shadow-sm'
                     : 'text-[#d1d4dc] hover:text-white hover:bg-[#1e222d]'
                 }`}
-                title={`Đổi khung thời gian ${tf}`}
+                title={`Đổi khung thời gian ${tf}${isIntradayTimeFrame(tf) ? ' (Nến nội phiên Realtime)' : ''}`}
               >
                 {tf}
               </button>
@@ -1534,14 +1590,18 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
             <button
               type="button"
               onClick={() => {
-                if (visibleStartIdx <= 20 && yearsLoaded < MAX_CHART_HISTORY_YEARS) {
+                if (!isIntraday && visibleStartIdx <= 20 && yearsLoaded < MAX_CHART_HISTORY_YEARS) {
                   void handleExtendOneMoreYear(15);
                 } else {
                   setPanOffset((prev) => Math.min(maxPanOffset, prev + 15));
                 }
               }}
               className="px-2 py-1 text-[#b2b5be] hover:text-white hover:bg-[#1e222d]"
-              title="Lùi về quá khứ 15 phiên (Tự động tải thêm +1 năm khi chạm biên trái)"
+              title={
+                isIntraday
+                  ? `Lùi về quá khứ 15 nến ${timeframe}`
+                  : 'Lùi về quá khứ 15 phiên (Tự động tải thêm +1 năm khi chạm biên trái)'
+              }
             >
               <Undo2 className="w-3.5 h-3.5" />
             </button>
@@ -2095,11 +2155,13 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
                     </button>
                   )}
                   <span
-                    className={`px-1.5 py-0.2 rounded text-[9px] font-semibold border ${
+                    className={`px-1.5 py-0.2 rounded text-[9px] font-semibold font-mono tabular-nums border ${
                       isExtendingHistory
                         ? 'bg-amber-500/20 border-amber-500/50 text-amber-300 animate-pulse'
                         : isLoadingLive
                         ? 'bg-purple-500/20 border-purple-500/50 text-purple-300 animate-pulse'
+                        : intradayNotice
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                         : lastRealtimeFetchTime
                         ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                         : 'bg-slate-800/80 border-slate-700 text-slate-400'
@@ -2108,7 +2170,11 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
                     {isExtendingHistory
                       ? `Đang tải thêm +1 năm cho ${selectedStock.symbol}...`
                       : isLoadingLive
-                      ? `Đang tải Realtime ${selectedStock.symbol}...`
+                      ? `Đang tải ${timeframe} ${selectedStock.symbol}...`
+                      : intradayNotice
+                      ? intradayNotice
+                      : isIntraday
+                      ? `Live ${lastRealtimeFetchTime || '--:--'} · ${chartData.points.length} nến ${timeframe} (${timeframe === '1H' ? '30s' : '15s'})`
                       : lastRealtimeFetchTime
                       ? `Live ${lastRealtimeFetchTime} · ${yearsLoaded}N (${chartData.points.length}P)`
                       : `Cache: ${yearsLoaded} năm (${chartData.points.length} phiên)`}
@@ -3249,25 +3315,37 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
             onTouchStart={(e) => e.stopPropagation()}
             className="h-8 bg-[#0e121b] px-2 flex items-center justify-between gap-2 shrink-0 border-t border-[#2a2e39] overflow-x-auto no-scrollbar"
           >
-            {/* Quick Range Period Selectors (Fialda Bottom Bar) */}
+            {/* Quick Range Period Selectors (Adapts automatically for Intraday vs Daily/Weekly/Monthly) */}
             <div className="flex items-center gap-0.5 shrink-0 border-r border-[#2a2e39] pr-1.5">
-              {[
-                { label: '1D', bars: 22 },
-                { label: '5D', bars: 5 },
-                { label: '1M', bars: 22 },
-                { label: '3M', bars: 66 },
-                { label: '6M', bars: 132 },
-                { label: '1Y', bars: 250 },
-                { label: 'Tất cả', bars: 500 }
-              ].map((rng) => (
+              {(isIntraday
+                ? (() => {
+                    const barsPerDay =
+                      timeframe === '5m' ? 54 : timeframe === '15m' ? 18 : timeframe === '30m' ? 9 : 5;
+                    return [
+                      { label: '1N', bars: Math.max(12, barsPerDay) },
+                      { label: '3N', bars: Math.max(24, barsPerDay * 3) },
+                      { label: '1T', bars: Math.max(40, barsPerDay * 5) },
+                      { label: '2T', bars: Math.max(60, barsPerDay * 10) },
+                      { label: 'Tất cả', bars: 400 }
+                    ];
+                  })()
+                : [
+                    { label: '5D', bars: 12 },
+                    { label: '1M', bars: 22 },
+                    { label: '3M', bars: 66 },
+                    { label: '6M', bars: 132 },
+                    { label: '1Y', bars: 250 },
+                    { label: 'Tất cả', bars: 500 }
+                  ]
+              ).map((rng) => (
                 <button
                   key={rng.label}
                   type="button"
                   onClick={() => {
-                    setVisibleBarsCount(Math.min(rng.bars, chartData.points.length));
-                    setPanOffset(0);
+                    setVisibleBarsCount(Math.max(12, Math.min(rng.bars, chartData.points.length)));
+                    setPanOffset(-4);
                   }}
-                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold text-slate-300 hover:text-white hover:bg-purple-600/30 transition-colors"
+                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold font-mono tabular-nums text-slate-300 hover:text-white hover:bg-purple-600/30 transition-colors"
                   title={`Khung nhìn ${rng.label}`}
                 >
                   {rng.label}
@@ -3275,50 +3353,60 @@ export const FialdaTechnicalChart: React.FC<FialdaTechnicalChartProps> = ({
               ))}
             </div>
 
-            {/* Left: Step Backward into History & On-Demand +1 Year Loader */}
+            {/* Left: Step Backward into History & On-Demand +1 Year Loader (Daily+ only) */}
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
                 onClick={() => {
-                  if (visibleStartIdx <= 25 && yearsLoaded < MAX_CHART_HISTORY_YEARS) {
+                  if (!isIntraday && visibleStartIdx <= 25 && yearsLoaded < MAX_CHART_HISTORY_YEARS) {
                     void handleExtendOneMoreYear(22);
                   } else {
                     setPanOffset((prev) => Math.min(maxPanOffset, prev + 22));
                   }
                 }}
                 className="px-1.5 py-0.5 rounded bg-[#1b2232] hover:bg-purple-600/40 text-[10px] font-semibold text-slate-200 flex items-center gap-0.5 transition-colors"
-                title="Lùi về quá khứ 1 tháng (22 phiên) — Tự động tải thêm +1 năm khi chạm biên trái"
+                title={
+                  isIntraday
+                    ? `Lùi về quá khứ 22 nến ${timeframe}`
+                    : 'Lùi về quá khứ 1 tháng (22 phiên) — Tự động tải thêm +1 năm khi chạm biên trái'
+                }
               >
                 <ChevronLeft className="w-3 h-3" />
-                <span>1T</span>
+                <span>{isIntraday ? '-22' : '1T'}</span>
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  if (visibleStartIdx <= 15 && yearsLoaded < MAX_CHART_HISTORY_YEARS) {
+                  if (!isIntraday && visibleStartIdx <= 15 && yearsLoaded < MAX_CHART_HISTORY_YEARS) {
                     void handleExtendOneMoreYear(7);
                   } else {
                     setPanOffset((prev) => Math.min(maxPanOffset, prev + 7));
                   }
                 }}
                 className="px-1.5 py-0.5 rounded bg-[#1b2232] hover:bg-purple-600/40 text-[10px] font-semibold text-slate-200 transition-colors"
-                title="Lùi 7 phiên"
+                title={isIntraday ? `Lùi 7 nến ${timeframe}` : 'Lùi 7 phiên'}
               >
-                -7P
+                {isIntraday ? '-7' : '-7P'}
               </button>
-              <button
-                type="button"
-                disabled={isExtendingHistory || yearsLoaded >= MAX_CHART_HISTORY_YEARS}
-                onClick={() => void handleExtendOneMoreYear(30)}
-                className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
-                  yearsLoaded >= MAX_CHART_HISTORY_YEARS
-                    ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                    : 'bg-emerald-600/30 border border-emerald-500/40 hover:bg-emerald-600/50 text-emerald-200'
-                }`}
-                title={`Tải thêm +1 năm dữ liệu lịch sử cho riêng mã ${selectedStock.symbol} và lưu cố định vào trình duyệt (Hiện có: ${yearsLoaded} năm)`}
-              >
-                {isExtendingHistory ? 'Đang tải...' : `+1 Năm (${yearsLoaded}N)`}
-              </button>
+              {!isIntraday ? (
+                <button
+                  type="button"
+                  disabled={isExtendingHistory || yearsLoaded >= MAX_CHART_HISTORY_YEARS}
+                  onClick={() => void handleExtendOneMoreYear(30)}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                    yearsLoaded >= MAX_CHART_HISTORY_YEARS
+                      ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                      : 'bg-emerald-600/30 border border-emerald-500/40 hover:bg-emerald-600/50 text-emerald-200'
+                  }`}
+                  title={`Tải thêm +1 năm dữ liệu lịch sử cho riêng mã ${selectedStock.symbol} và lưu cố định vào trình duyệt (Hiện có: ${yearsLoaded} năm)`}
+                >
+                  {isExtendingHistory ? 'Đang tải...' : `+1 Năm (${yearsLoaded}N)`}
+                </button>
+              ) : (
+                <span className="px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-emerald-300/90">
+                  {chartData.points.length} nến {timeframe}
+                </span>
+              )}
             </div>
 
             {/* Center: Interactive Timeline Range Slider */}
