@@ -17,10 +17,16 @@ import {
   inspectDeltaCacheFreshness,
   getItemEffectiveDate,
   dateStrToUnixSec,
+  countTradingDaysBetween,
   setKnownLatestMarketDate,
   setKnownLiveMarketProbe,
   getVietnamSessionClockInfo
 } from '../services/marketCacheStorage';
+import {
+  fetchBulkMarketBoardT0,
+  fetchStaticEodSnapshotIfNewer,
+  BulkBoardQuote
+} from '../services/bulkBoardService';
 import {
   isChartPriorityActive,
   getActiveChartPrioritySymbol,
@@ -54,6 +60,11 @@ export type SyncScopeMode =
   | 'BY_EXCHANGE'
   | 'FULL_1626';
 
+export type TurboSyncStrategy =
+  | 'BULK_BOARD_INSTANT'
+  | 'BULK_PLUS_GAP_FILL'
+  | 'DCHART_FALLBACK';
+
 export interface SyncLogItem {
   symbol: string;
   exchange: ExchangeType;
@@ -69,7 +80,13 @@ export interface SyncLogItem {
   missingCandlesAdded?: number;
   fromCacheDate?: string;
   toLatestDate?: string;
-  status: 'T0_CACHE_HIT' | 'INTRADAY_T0_REFRESH' | 'EOD_FINAL_LOCK' | 'ADJUSTED_REFRESH' | 'LIVE_HTTP';
+  status:
+    | 'BULK_BOARD_T0'
+    | 'T0_CACHE_HIT'
+    | 'INTRADAY_T0_REFRESH'
+    | 'EOD_FINAL_LOCK'
+    | 'ADJUSTED_REFRESH'
+    | 'LIVE_HTTP';
   timestamp: string;
 }
 
@@ -83,6 +100,10 @@ export interface SyncBatchProgress {
   invalidatedCount?: number;
   refreshedAdjustedCount?: number;
   t0SnapshotCount?: number;
+  activeTradingCount?: number;
+  skippedZeroVolCount?: number;
+  bulkBoardMs?: number;
+  syncStrategy?: TurboSyncStrategy;
   batchIndex: number;
   totalBatches: number;
   currentBatchSymbols: string[];
@@ -101,7 +122,7 @@ export interface MarketIndexLiveStatus {
   vnIndexChangePct: number;
 }
 
-// Mặc định 45 mã/lô -> 1.626 mã chia thành đúng 36-37 lô tốc độ cao
+// Mặc định 45 mã/lô cho phần tải bù các mã có giao dịch (Vol > 0) còn thiếu >= 2 phiên
 export const DEFAULT_SYNC_BATCH_SIZE = 45;
 
 function expandTo260Bars(recentCloses: number[], price52wAgo?: number): number[] {
@@ -184,6 +205,9 @@ export interface SyncOptions {
       t0SnapshotCount?: number;
       cacheHitCount?: number;
       invalidatedRefreshedCount?: number;
+      activeTradingCount?: number;
+      skippedZeroVolCount?: number;
+      bulkBoardMs?: number;
     }
   ) => void;
 }
@@ -195,15 +219,33 @@ function normalizePrice(val: any, fallback = 0): number {
   return Math.round(normalized * 100) / 100;
 }
 
+function bulkQuoteToIntradayT0(q: BulkBoardQuote): IntradayT0Quote {
+  return {
+    symbol: q.symbol,
+    exchange: q.exchange,
+    date: q.date,
+    basicPrice: q.basicPrice,
+    open: q.open,
+    high: q.high,
+    low: q.low,
+    close: q.close,
+    average: q.average,
+    volume: q.volume,
+    totalValueB: q.totalValueB,
+    change: q.change,
+    changePct: q.changePct
+  };
+}
+
 /**
  * Gọi HTTP JSON KHÔNG gắn custom header `Accept: application/json`
  * (vì cổng dchart-api của VNDirect trả Content-Type: text/plain và sẽ báo lỗi 406 nếu ép Accept: application/json).
- * Tự động retry trực tiếp 4 lần với tham số `_r` để vượt qua node load-balancer lỗi SymbolInfo của VNDirect trong ~60-90ms.
+ * Tự động retry trực tiếp với tham số `_r` để vượt qua node load-balancer lỗi SymbolInfo của VNDirect.
  */
 async function fetchJsonDirectWithRetry(
   targetUrl: string,
   timeoutMs: number,
-  directRetries = 4
+  directRetries = 2
 ): Promise<any | null> {
   const tryFetch = async (url: string, ms: number): Promise<any | null> => {
     const controller = new AbortController();
@@ -223,7 +265,7 @@ async function fetchJsonDirectWithRetry(
     }
   };
 
-  const perAttemptMs = Math.max(1200, Math.floor(timeoutMs / Math.max(1, directRetries - 1)));
+  const perAttemptMs = Math.max(950, Math.floor(timeoutMs / Math.max(1, directRetries)));
   for (let attempt = 0; attempt < directRetries; attempt++) {
     const sep = targetUrl.includes('?') ? '&' : '?';
     const urlWithRetry =
@@ -235,11 +277,7 @@ async function fetchJsonDirectWithRetry(
 }
 
 /**
- * BƯỚC 2 (Khi mở app, bấm Filter hoặc kiểm tra định kỳ trong phiên):
- * Chạy 1 request cực nhẹ (< 100ms) kiểm tra chỉ số VNINDEX trên VNDirect để lấy cả 3 thông số:
- * - Ngày giao dịch mới nhất (latestMarketDate)
- * - Giá Close thực tế hiện tại của VNINDEX (vnIndexClose)
- * - Tổng Khối lượng hiện tại của VNINDEX (vnIndexVolume)
+ * Kiểm tra nhanh chỉ số VNINDEX trên VNDirect (< 150ms) để lấy Ngày + Giá Close + Volume
  */
 export async function checkLatestMarketTradingDateFromVNDirect(
   timeoutMs = 2400
@@ -247,7 +285,7 @@ export async function checkLatestMarketTradingDateFromVNDirect(
   const toSec = Math.floor(Date.now() / 1000);
   const fromSec = toSec - 15 * 86400;
   const url = `https://dchart-api.vndirect.com.vn/dchart/history?resolution=D&symbol=VNINDEX&from=${fromSec}&to=${toSec}`;
-  const data = await fetchJsonDirectWithRetry(url, timeoutMs, 4);
+  const data = await fetchJsonDirectWithRetry(url, timeoutMs, 3);
 
   if (!data || data.s !== 'ok' || !Array.isArray(data.t) || data.t.length === 0) {
     return null;
@@ -286,13 +324,14 @@ async function fetchVNDirectDChartCandles(
   fromSec: number,
   toSec: number,
   timeoutMs: number,
-  minCandles = 1
+  minCandles = 1,
+  directRetries = 2
 ): Promise<DeltaHistoricalCandle[] | null> {
   const targetUrl = `https://dchart-api.vndirect.com.vn/dchart/history?resolution=D&symbol=${encodeURIComponent(
     symbol
   )}&from=${fromSec}&to=${toSec}`;
 
-  const data = await fetchJsonDirectWithRetry(targetUrl, timeoutMs, 4);
+  const data = await fetchJsonDirectWithRetry(targetUrl, timeoutMs, directRetries);
   if (!data || data.s !== 'ok' || !Array.isArray(data.c) || data.c.length < minCandles) {
     return null;
   }
@@ -406,7 +445,7 @@ function buildDeltaCacheItemFromCandles(
  * Kiểm định 3 chiều xem trên VNDirect có dữ liệu mới hơn Cache hiện tại không:
  * - Bước 1: Nạp Cache từ IndexedDB/RAM
  * - Bước 2: Gọi 1 request nhẹ kiểm tra VNINDEX lấy { Ngày, Giá Close, Volume }
- * - Bước 3: Đối chiếu Ngày + Giá Close & Volume VNINDEX + Số phút trôi qua trong phiên (1-3 phút) + Kiểm tra chốt giá cuối ngày buổi tối
+ * - Bước 3: Đối chiếu Ngày + Giá Close & Volume VNINDEX + Số phút trôi qua trong phiên + Chốt giá cuối ngày buổi tối
  */
 export async function checkAndDecideMarketDeltaSync(
   currentStocks: StockData[]
@@ -437,13 +476,14 @@ export async function checkAndDecideMarketDeltaSync(
 }
 
 /**
- * Luồng Đồng Bộ Delta Caching Kết Hợp Realtime Intraday T0 (36 Lô - 45 mã/lô):
- * - Quá khứ (<= T-1): Đã có trong IndexedDB thì khóa cố định, không bao giờ tải lại (trừ khi mã có chia tách cổ tức |Δ| > 0.05).
- * - Ngày thiếu: Chỉ tải đúng khoảng thời gian còn thiếu (from = lastSyncDate -> now).
- * - Cùng ngày hôm nay (T0):
- *   + Nếu phát hiện Giá Close hoặc Volume của VNINDEX thay đổi, hoặc đã qua >= 2 phút trong giờ giao dịch (09:00-15:05),
- *     hoặc mở app buổi tối cần chốt lại giá đóng cửa cuối ngày sau phiên ATC:
- *     Hệ thống làm mới cây nến T0 cho các mã trong 36 lô (chỉ lấy cửa sổ nến ngắn hạn ~3-5 ngày quanh T-1 & T0).
+ * KIẾN TRÚC TĂNG TỐC 3 TẦNG KHÔNG CẦN SERVER RIÊNG (Web + GitHub Pages + Android APK):
+ * - Tầng 1 (Bulk Board 3 Request ~0.5 giây): Tải bảng giá trực tiếp cả 3 sàn HOSE/HNX/UPCOM (CORS: *).
+ *   + Bỏ qua hoàn toàn ~900+ mã thanh khoản = 0 (không gọi API lẻ).
+ *   + Ghép thẳng cây nến T0 realtime vào RAM + IndexedDB cho mọi mã đã đủ lịch sử T-1 (< 1 giây toàn thị trường!).
+ *   + Tự động phát hiện mã chia cổ tức/tách CP nhờ đối chiếu `basicPrice` vs `lastClose`/`lastAvgPrice` (|Δ| > 0.05).
+ * - Tầng 3 (Snapshot EOD tĩnh GitHub Pages ~0.4 giây): Khi máy mới hoặc nghỉ nhiều ngày, tự tải 1 file JSON EOD tĩnh nạp bù tức thì.
+ * - Tầng 2 (Selective Gap-Fill 10 Worker): Chỉ gọi `dchart-api` cho riêng nhóm mã CÓ GIAO DỊCH (Vol > 0) còn thiếu >= 2 phiên hoặc có chia tách,
+ *   vẫn giữ nguyên cơ chế tạm dừng tức thì nhường 100% băng thông cho Biểu đồ khi người dùng xem/đổi mã.
  */
 export async function syncRealMarketDataFromVNDirect(
   currentStocks: StockData[],
@@ -456,6 +496,10 @@ export async function syncRealMarketDataFromVNDirect(
   t0SnapshotCount: number;
   cacheHitCount: number;
   invalidatedRefreshedCount: number;
+  activeTradingCount: number;
+  skippedZeroVolCount: number;
+  bulkBoardMs: number;
+  syncStrategy: TurboSyncStrategy;
   lastDate: string;
   updateReason: DeltaSyncUpdateReason;
   updateReasonText: string;
@@ -469,39 +513,103 @@ export async function syncRealMarketDataFromVNDirect(
 
   const mode: SyncScopeMode = opts.mode || 'DELTA_ADJUSTED';
   const batchSize = Math.max(25, opts.batchSize || DEFAULT_SYNC_BATCH_SIZE);
-  const timeoutMs = opts.timeoutMs || 3400;
+  const fastTimeoutMs = Math.min(2000, opts.timeoutMs || 1800);
   const targetExchanges = opts.targetExchanges || ['HOSE', 'HNX', 'UPCOM'];
 
-  // BƯỚC 1: Reload Data Cache Cũ từ IndexedDB lên RAM
+  // BƯỚC 1: Nạp Data Cache Cũ từ IndexedDB lên RAM (0ms)
   const { cacheMap } = await hydrateDeltaCacheToRAM(currentStocks);
   const totalUniverse = currentStocks.length;
 
-  // BƯỚC 2: Gọi 1 request kiểm tra VNINDEX để đối chiếu Ngày + Giá Close + Volume
-  const marketIndex = await checkLatestMarketTradingDateFromVNDirect(2400);
+  // BƯỚC 2: Gọi SONG SONG Tầng 1 (Bảng giá tổng hợp 3 sàn ~0.5s) + VNINDEX Probe (~0.2s)
+  const [bulkBoard, marketIndex] = await Promise.all([
+    fetchBulkMarketBoardT0(3500),
+    checkLatestMarketTradingDateFromVNDirect(2400)
+  ]);
+
   if (marketIndex && opts.onMarketIndexUpdate) {
     opts.onMarketIndexUpdate(marketIndex);
   }
-  let lastTradingDate = marketIndex?.latestMarketDate || getVietnamDateByTradingOffset(0);
 
-  // Kiểm định 3 chiều (Ngày + Giá Close/Volume VNINDEX + Số phút trong phiên + Chốt giá buổi tối)
-  const freshness = inspectDeltaCacheFreshness(totalUniverse, lastTradingDate, marketIndex);
+  let lastTradingDate =
+    marketIndex?.latestMarketDate || bulkBoard?.marketDate || getVietnamDateByTradingOffset(0);
+  if (bulkBoard?.marketDate && bulkBoard.marketDate > lastTradingDate) {
+    lastTradingDate = bulkBoard.marketDate;
+  }
+
+  let freshness = inspectDeltaCacheFreshness(totalUniverse, lastTradingDate, marketIndex);
   const clock = getVietnamSessionClockInfo();
-
-  let workingStocks = buildStocksFromRamDeltaCache(currentStocks);
-
-  const recentLogs: SyncLogItem[] = [];
-  const exchangeDone = { HOSE: 0, HNX: 0, UPCOM: 0 };
-  let cacheHitCount = 0;
-  let refreshedAdjustedCount = 0;
 
   const stockBySymbol = new Map<string, StockData>();
   for (const s of currentStocks) {
     stockBySymbol.set(s.symbol, s);
   }
 
-  // Sắp xếp ưu tiên các mã thanh khoản cao (total_value giảm dần) để các mã trụ/thanh khoản lớn cập nhật ngay từ Lô 1
+  // TẦNG 3 (Tự động nếu thiếu >= 2 ngày lịch sử hoặc lần đầu mở máy):
+  // Thử nạp 1 file EOD Snapshot tĩnh từ GitHub Pages CDN (~0.4s) để bù toàn bộ quá khứ mà không cần gọi hàng trăm request lẻ!
+  if (freshness.missingDaysEstimate >= 2 || freshness.realSyncedCount < 250) {
+    const eodSnapshot = await fetchStaticEodSnapshotIfNewer(freshness.latestCachedDate, 2200);
+    if (eodSnapshot && eodSnapshot.symbols) {
+      const snapshotMergedItems: StockDeltaCacheItem[] = [];
+      for (const [sym, snapEntry] of Object.entries(eodSnapshot.symbols)) {
+        const stock = stockBySymbol.get(sym);
+        if (!stock || !Array.isArray(snapEntry?.recentCandles) || snapEntry.recentCandles.length === 0) {
+          continue;
+        }
+        const prevCache = cacheMap.get(sym);
+        const candleMap = new Map<string, DeltaHistoricalCandle>();
+        if (prevCache && Array.isArray(prevCache.candles)) {
+          for (const c of prevCache.candles) {
+            candleMap.set(c.date, c);
+          }
+        }
+        for (const c of snapEntry.recentCandles) {
+          if (c && c.date && c.close > 0) {
+            candleMap.set(c.date, c);
+          }
+        }
+        const merged = Array.from(candleMap.values())
+          .sort((a, b) => a.date.localeCompare(b.date))
+          .slice(-255);
+        if (merged.length >= 20) {
+          const { item } = buildDeltaCacheItemFromCandles(sym, stock.exchange, merged);
+          snapshotMergedItems.push(item);
+        }
+      }
+
+      if (snapshotMergedItems.length >= 100) {
+        await saveStockDeltaCachesBatch(snapshotMergedItems, {
+          lastSyncDate: eodSnapshot.generatedDate,
+          liveHttpCount: snapshotMergedItems.length,
+          totalStocks: totalUniverse,
+          t0SnapshotCount: snapshotMergedItems.length,
+          cacheHitCount: snapshotMergedItems.length,
+          latestMarketDate: lastTradingDate,
+          vnIndexClose: eodSnapshot.vnIndexClose ?? marketIndex?.vnIndexClose,
+          vnIndexVolume: eodSnapshot.vnIndexVolume ?? marketIndex?.vnIndexVolume,
+          isEndOfDayLocked: false
+        });
+        freshness = inspectDeltaCacheFreshness(totalUniverse, lastTradingDate, marketIndex);
+      }
+    }
+  }
+
+  let workingStocks = buildStocksFromRamDeltaCache(currentStocks);
+  const recentLogs: SyncLogItem[] = [];
+  const exchangeDone = { HOSE: 0, HNX: 0, UPCOM: 0 };
+  let cacheHitCount = 0;
+  let refreshedAdjustedCount = 0;
+  let activeTradingCount = 0;
+  let skippedZeroVolCount = 0;
+  const bulkBoardMs = bulkBoard?.elapsedMs || 0;
+  let syncStrategy: TurboSyncStrategy = bulkBoard ? 'BULK_BOARD_INSTANT' : 'DCHART_FALLBACK';
+
+  // Sắp xếp ưu tiên các mã thanh khoản cao nhất hôm nay (từ Bulk Board nếu có, fallback về total_value)
   const sortedSymbols = [...currentStocks]
-    .sort((a, b) => (b.total_value || 0) - (a.total_value || 0))
+    .sort((a, b) => {
+      const valA = bulkBoard?.quotesBySymbol.get(a.symbol)?.totalValueB ?? a.total_value ?? 0;
+      const valB = bulkBoard?.quotesBySymbol.get(b.symbol)?.totalValueB ?? b.total_value ?? 0;
+      return valB - valA;
+    })
     .filter((s) => {
       if (mode === 'BY_EXCHANGE') return targetExchanges.includes(s.exchange);
       return true;
@@ -509,100 +617,300 @@ export async function syncRealMarketDataFromVNDirect(
     .slice(0, mode === 'FAST_200' ? 200 : currentStocks.length)
     .map((s) => s.symbol);
 
-  // BƯỚC 3: Xét duyệt từng mã dựa trên kết quả kiểm định 3 chiều
   const symbolsToDeltaUpdate: string[] = [];
+  const adjustedRefreshSet = new Set<string>();
+  const bulkT0QuoteBySymbol = new Map<string, IntradayT0Quote>();
   const nowTime = new Date().toLocaleTimeString('vi-VN', { hour12: false });
 
-  // Nếu freshness.needsUpdate === true (do nhảy giá Close/Vol trong phiên, hoặc quá 2 phút trong phiên, hoặc kiểm tra chốt giá buổi tối)
-  // thì toàn bộ các mã mục tiêu cần được làm mới nến T0!
-  const requireGlobalT0Refresh =
-    opts.forceManualSync ||
-    mode === 'INTRADAY_T0_ONLY' ||
-    freshness.updateReason === 'INTRADAY_PRICE_VOL_CHANGE' ||
-    freshness.updateReason === 'INTRADAY_TIME_ELAPSED' ||
-    freshness.updateReason === 'EOD_FINAL_CLOSE_CHECK';
+  if (bulkBoard) {
+    // =========================================================================
+    // TẦNG 1: XỬ LÝ TỨC THÌ TỪ BẢNG GIÁ 3 SÀN (0.5s) + LỌC BỎ MÃ THANH KHOẢN = 0
+    // =========================================================================
+    const instantT0ItemsToSave: StockDeltaCacheItem[] = [];
 
-  for (const sym of sortedSymbols) {
-    const stock = stockBySymbol.get(sym)!;
-    const cached = cacheMap.get(sym);
+    for (const sym of sortedSymbols) {
+      const stock = stockBySymbol.get(sym)!;
+      const boardQuote = bulkBoard.quotesBySymbol.get(sym);
 
-    if (!cached || cached.candles.length < 20 || cached.isBaselineSeed) {
+      // Lọc sạch nhóm mã không có giao dịch (volume = 0) -> bỏ qua hoàn toàn, 0 request lẻ!
+      if (!boardQuote || boardQuote.volume <= 0) {
+        skippedZeroVolCount++;
+        continue;
+      }
+
+      activeTradingCount++;
+      const t0Quote = bulkQuoteToIntradayT0(boardQuote);
+      bulkT0QuoteBySymbol.set(sym, t0Quote);
+
+      const prevCache = cacheMap.get(sym);
+      const hasRealHistory = Boolean(
+        prevCache && !prevCache.isBaselineSeed && prevCache.candles.length >= 20
+      );
+
+      if (hasRealHistory && prevCache) {
+        const shouldRollPendingT0ToHistory = Boolean(
+          prevCache.pendingT0 &&
+            prevCache.pendingT0.date < t0Quote.date &&
+            prevCache.pendingT0.date > prevCache.lastSyncDate
+        );
+
+        const effectiveT1Date = shouldRollPendingT0ToHistory
+          ? prevCache.pendingT0!.date
+          : prevCache.lastSyncDate;
+
+        const tradingGap = countTradingDaysBetween(effectiveT1Date, t0Quote.date);
+
+        // Nếu lịch sử quá khứ đã sát tới T-1 (cách hôm nay <= 1 phiên giao dịch, kể cả Thứ 6 -> Thứ 2):
+        if (tradingGap <= 1) {
+          const cachedRefPrice = shouldRollPendingT0ToHistory
+            ? stock.exchange === 'UPCOM'
+              ? prevCache.pendingT0!.average || prevCache.pendingT0!.close
+              : prevCache.pendingT0!.close
+            : stock.exchange === 'UPCOM'
+            ? prevCache.lastAvgPrice || prevCache.lastClose
+            : prevCache.lastClose;
+
+          const refDiff = Math.abs(t0Quote.basicPrice - cachedRefPrice);
+
+          // Đối chiếu giá tham chiếu hôm nay với giá đóng cửa T-1:
+          // Nếu |Δ| <= 0.05 -> Ghép thẳng nến T0 tức thì (0 request dchart-api!)
+          if (refDiff <= 0.05) {
+            let nextCandles = prevCache.candles;
+            let nextLastSyncDate = prevCache.lastSyncDate;
+            let nextLastClose = prevCache.lastClose;
+            let nextLastAvgPrice = prevCache.lastAvgPrice;
+
+            if (shouldRollPendingT0ToHistory && prevCache.pendingT0) {
+              const promotedCandle: DeltaHistoricalCandle = {
+                date: prevCache.pendingT0.date,
+                open: prevCache.pendingT0.open,
+                high: prevCache.pendingT0.high,
+                low: prevCache.pendingT0.low,
+                close: prevCache.pendingT0.close,
+                average: prevCache.pendingT0.average,
+                volume: prevCache.pendingT0.volume
+              };
+              const lastExisting = nextCandles[nextCandles.length - 1];
+              if (!lastExisting || lastExisting.date < promotedCandle.date) {
+                nextCandles = [...nextCandles, promotedCandle].slice(-250);
+              }
+              nextLastSyncDate = promotedCandle.date;
+              nextLastClose = promotedCandle.close;
+              nextLastAvgPrice = promotedCandle.average;
+            }
+
+            const oldDisplayedPrice = prevCache.pendingT0?.close || prevCache.lastClose;
+            const graftedItem: StockDeltaCacheItem = {
+              symbol: sym,
+              exchange: stock.exchange,
+              lastSyncDate: nextLastSyncDate,
+              lastClose: nextLastClose,
+              lastAvgPrice: nextLastAvgPrice,
+              candles: nextCandles,
+              verifiedT0Date: t0Quote.date,
+              isBaselineSeed: false,
+              pendingT0: {
+                date: t0Quote.date,
+                open: t0Quote.open,
+                high: t0Quote.high,
+                low: t0Quote.low,
+                close: t0Quote.close,
+                average: t0Quote.average,
+                volume: t0Quote.volume,
+                basicPrice: t0Quote.basicPrice,
+                change: t0Quote.change,
+                changePct: t0Quote.changePct,
+                totalValueB: t0Quote.totalValueB
+              }
+            };
+
+            instantT0ItemsToSave.push(graftedItem);
+            cacheHitCount++;
+            exchangeDone[stock.exchange]++;
+
+            if (recentLogs.length < 80) {
+              recentLogs.push({
+                symbol: sym,
+                exchange: stock.exchange,
+                oldPrice: oldDisplayedPrice,
+                newPrice: t0Quote.close,
+                basicPrice: t0Quote.basicPrice,
+                cachedRefPrice,
+                refDiff: Math.round(refDiff * 1000) / 1000,
+                changePct: t0Quote.changePct,
+                totalVolume: t0Quote.volume,
+                totalValue: t0Quote.totalValueB,
+                barsCount: nextCandles.length + 1,
+                missingCandlesAdded: shouldRollPendingT0ToHistory ? 1 : 0,
+                fromCacheDate: effectiveT1Date,
+                toLatestDate: t0Quote.date,
+                status: clock.isAfterMarketClose ? 'EOD_FINAL_LOCK' : 'BULK_BOARD_T0',
+                timestamp: nowTime
+              });
+            }
+            continue;
+          }
+
+          // Nếu |Δ| > 0.05 -> Phát hiện mã chia cổ tức/tách cổ phiếu -> đánh dấu tải lại full 250 phiên đã điều chỉnh!
+          adjustedRefreshSet.add(sym);
+          symbolsToDeltaUpdate.push(sym);
+          continue;
+        }
+      }
+
+      // Thiếu >= 2 phiên lịch sử quá khứ hoặc lần đầu nạp từ baseline -> đưa vào hàng đợi Tầng 2 (chỉ gồm mã Vol > 0)
       symbolsToDeltaUpdate.push(sym);
-      continue;
     }
 
-    const effectiveDate = getItemEffectiveDate(cached);
-
-    // Nếu mã thiếu ngày (effectiveDate < lastTradingDate) HOẶC thị trường có biến động nến T0 mới cần làm mới:
-    if (effectiveDate < lastTradingDate || requireGlobalT0Refresh) {
-      symbolsToDeltaUpdate.push(sym);
-      continue;
-    }
-
-    // Chỉ khi cùng ngày, Giá Close & Volume VNINDEX không đổi, và đã chốt cuối ngày (hoặc vừa cập nhật < 2 phút trước):
-    cacheHitCount++;
-    exchangeDone[stock.exchange]++;
-    if (recentLogs.length < 60 && cached.pendingT0) {
-      recentLogs.push({
-        symbol: sym,
-        exchange: stock.exchange,
-        oldPrice: cached.lastClose,
-        newPrice: cached.pendingT0.close,
-        basicPrice: cached.pendingT0.basicPrice ?? cached.lastClose,
-        cachedRefPrice: stock.exchange === 'UPCOM' ? cached.lastAvgPrice : cached.lastClose,
-        refDiff: 0,
-        changePct: cached.pendingT0.changePct ?? 0,
-        totalVolume: cached.pendingT0.volume,
-        totalValue: cached.pendingT0.totalValueB ?? 0,
-        barsCount: cached.candles.length + 1,
-        missingCandlesAdded: 0,
-        fromCacheDate: effectiveDate,
-        toLatestDate: effectiveDate,
-        status: 'T0_CACHE_HIT',
-        timestamp: nowTime
+    // Ưu tiên đẩy các mã chia tách lên đầu hàng đợi Tầng 2
+    if (adjustedRefreshSet.size > 0) {
+      symbolsToDeltaUpdate.sort((a, b) => {
+        const aAdj = adjustedRefreshSet.has(a) ? 0 : 1;
+        const bAdj = adjustedRefreshSet.has(b) ? 0 : 1;
+        return aAdj - bAdj;
       });
     }
-  }
 
-  // BƯỚC 4: Chạy cập nhật nối tiếp phần ngày còn thiếu / làm mới nến T0 theo 36-37 Lô (45 mã/lô)
-  const totalToProcess = symbolsToDeltaUpdate.length;
-  const totalBatches = Math.max(1, Math.ceil(totalToProcess / batchSize));
-  const toSec = Math.floor(Date.now() / 1000);
-  const fromSec380d = toSec - 380 * 86400;
+    syncStrategy =
+      symbolsToDeltaUpdate.length === 0 ? 'BULK_BOARD_INSTANT' : 'BULK_PLUS_GAP_FILL';
 
-  if (totalToProcess === 0) {
-    if (opts.onBatchProgress) {
-      opts.onBatchProgress({
-        processed: sortedSymbols.length,
-        totalTarget: sortedSymbols.length,
-        totalUniverse,
-        liveUpdatedCount: cacheHitCount,
-        fallbackCount: 0,
+    // Lưu tức thì toàn bộ các mã đã ghép T0 từ Bảng giá 3 sàn vào RAM + IndexedDB!
+    setKnownLatestMarketDate(lastTradingDate);
+    if (instantT0ItemsToSave.length > 0 || symbolsToDeltaUpdate.length === 0) {
+      const shouldLockInstantEod = clock.isAfterMarketClose && symbolsToDeltaUpdate.length === 0;
+      await saveStockDeltaCachesBatch(instantT0ItemsToSave, {
+        lastSyncDate: lastTradingDate,
+        liveHttpCount: cacheHitCount,
+        totalStocks: totalUniverse,
+        t0SnapshotCount: activeTradingCount,
+        invalidatedRefreshedCount: refreshedAdjustedCount,
         cacheHitCount,
-        invalidatedCount: 0,
-        refreshedAdjustedCount: 0,
-        t0SnapshotCount: cacheHitCount,
-        batchIndex: 1,
-        totalBatches: 1,
-        currentBatchSymbols: [],
-        recentLogs: [...recentLogs],
-        exchangeDone: { ...exchangeDone },
-        updateReason: freshness.updateReason,
-        updateReasonText: freshness.updateReasonText
+        latestMarketDate: lastTradingDate,
+        vnIndexClose: marketIndex?.vnIndexClose,
+        vnIndexVolume: marketIndex?.vnIndexVolume,
+        isEndOfDayLocked: shouldLockInstantEod,
+        activeTradingCount,
+        skippedZeroVolCount,
+        bulkBoardMs
       });
     }
+
+    // Cập nhật ngay toàn bộ giá T0 mới nhất lên Bộ lọc (< 0.8s sau khi mở app / bấm lọc!)
+    workingStocks = buildStocksFromRamDeltaCache(currentStocks, bulkT0QuoteBySymbol);
+
+    const activeTargetCount = Math.max(1, activeTradingCount);
     if (opts.onIncrementalStocksUpdate) {
       opts.onIncrementalStocksUpdate(workingStocks, {
         lastDate: lastTradingDate,
-        liveHttpCount: cacheHitCount,
-        processed: sortedSymbols.length,
-        totalTarget: sortedSymbols.length,
-        t0SnapshotCount: cacheHitCount,
+        liveHttpCount: Math.max(cacheHitCount, activeTradingCount),
+        processed: cacheHitCount,
+        totalTarget: activeTargetCount,
+        t0SnapshotCount: activeTradingCount,
         cacheHitCount,
-        invalidatedRefreshedCount: 0
+        invalidatedRefreshedCount: refreshedAdjustedCount,
+        activeTradingCount,
+        skippedZeroVolCount,
+        bulkBoardMs
       });
     }
+
+    if (opts.onBatchProgress) {
+      opts.onBatchProgress({
+        processed: symbolsToDeltaUpdate.length === 0 ? activeTargetCount : cacheHitCount,
+        totalTarget: activeTargetCount,
+        totalUniverse,
+        liveUpdatedCount: Math.max(cacheHitCount, activeTradingCount),
+        fallbackCount: 0,
+        cacheHitCount,
+        invalidatedCount: refreshedAdjustedCount,
+        refreshedAdjustedCount,
+        t0SnapshotCount: activeTradingCount,
+        activeTradingCount,
+        skippedZeroVolCount,
+        bulkBoardMs,
+        syncStrategy,
+        batchIndex: 1,
+        totalBatches: Math.max(1, Math.ceil(symbolsToDeltaUpdate.length / batchSize)),
+        currentBatchSymbols: symbolsToDeltaUpdate.slice(0, 8),
+        recentLogs: [...recentLogs],
+        exchangeDone: { ...exchangeDone },
+        updateReason: freshness.updateReason,
+        updateReasonText: freshness.updateReasonText,
+        pausedForChartSymbol: null
+      });
+    }
+
+    // Nếu 100% mã có giao dịch đã ghép T0 trực tiếp xong (< 1 giây) -> KẾT THÚC NGAY!
+    if (symbolsToDeltaUpdate.length === 0) {
+      const breakdown = getExchangeBreakdown(workingStocks);
+      return {
+        stocks: workingStocks,
+        successCount: workingStocks.length,
+        liveHttpCount: cacheHitCount,
+        fallbackCount: skippedZeroVolCount,
+        t0SnapshotCount: activeTradingCount,
+        cacheHitCount,
+        invalidatedRefreshedCount: refreshedAdjustedCount,
+        activeTradingCount,
+        skippedZeroVolCount,
+        bulkBoardMs,
+        syncStrategy: 'BULK_BOARD_INSTANT',
+        lastDate: lastTradingDate,
+        updateReason: freshness.updateReason,
+        updateReasonText: freshness.updateReasonText,
+        breakdown: {
+          HOSE: breakdown.HOSE,
+          HNX: breakdown.HNX,
+          UPCOM: breakdown.UPCOM
+        },
+        logs: recentLogs
+      };
+    }
   } else {
+    // =========================================================================
+    // FALLBACK (Chỉ chạy nếu cả 3 cổng bảng giá tổng hợp không phản hồi)
+    // =========================================================================
+    const requireGlobalT0Refresh =
+      opts.forceManualSync ||
+      mode === 'INTRADAY_T0_ONLY' ||
+      freshness.updateReason === 'INTRADAY_PRICE_VOL_CHANGE' ||
+      freshness.updateReason === 'INTRADAY_TIME_ELAPSED' ||
+      freshness.updateReason === 'EOD_FINAL_CLOSE_CHECK';
+
+    for (const sym of sortedSymbols) {
+      const stock = stockBySymbol.get(sym)!;
+      const cached = cacheMap.get(sym);
+
+      if (!cached || cached.candles.length < 20 || cached.isBaselineSeed) {
+        symbolsToDeltaUpdate.push(sym);
+        continue;
+      }
+
+      const effectiveDate = getItemEffectiveDate(cached);
+      if (effectiveDate < lastTradingDate || requireGlobalT0Refresh) {
+        symbolsToDeltaUpdate.push(sym);
+        continue;
+      }
+
+      cacheHitCount++;
+      exchangeDone[stock.exchange]++;
+    }
+    activeTradingCount = sortedSymbols.length;
+  }
+
+  // ===========================================================================
+  // TẦNG 2: SELECTIVE GAP-FILL & SPLIT REFRESH (10 WORKERS SONG SONG)
+  // Chỉ chạy cho đúng nhóm mã CÓ GIAO DỊCH (Vol > 0) bị thiếu >= 2 phiên hoặc có chia tách
+  // Luôn tôn trọng Preemptive Priority của Biểu đồ Kỹ thuật (tạm dừng tức thì khi xem mã!)
+  // ===========================================================================
+  const totalToProcess = symbolsToDeltaUpdate.length;
+  const totalTargetCount = Math.max(1, activeTradingCount || sortedSymbols.length);
+  const totalBatches = Math.max(1, Math.ceil(totalToProcess / batchSize));
+  const toSec = Math.floor(Date.now() / 1000);
+  const fromSec380d = toSec - 380 * 86400;
+  const baseAlreadyDone = cacheHitCount;
+
+  if (totalToProcess > 0) {
     for (let b = 0; b < totalToProcess; b += batchSize) {
       if (opts.shouldAbort && opts.shouldAbort()) {
         break;
@@ -613,24 +921,24 @@ export async function syncRealMarketDataFromVNDirect(
       const batchCacheToSave: StockDeltaCacheItem[] = [];
       const batchTime = new Date().toLocaleTimeString('vi-VN', { hour12: false });
 
-      // Nếu người dùng đang mở Biểu đồ / đổi mã -> Tạm dừng ngay trước khi chạy lô để nhường 100% băng thông cho 1 mã biểu đồ
       if (isChartPriorityActive()) {
         if (opts.onBatchProgress) {
           const totalSyncedNow = cacheHitCount + refreshedAdjustedCount;
-          const processedNow = Math.max(
-            totalSyncedNow,
-            sortedSymbols.length - totalToProcess + b
-          );
+          const processedNow = Math.min(totalTargetCount, baseAlreadyDone + b);
           opts.onBatchProgress({
             processed: processedNow,
-            totalTarget: sortedSymbols.length,
+            totalTarget: totalTargetCount,
             totalUniverse,
             liveUpdatedCount: totalSyncedNow,
             fallbackCount: Math.max(0, processedNow - totalSyncedNow),
             cacheHitCount,
             invalidatedCount: refreshedAdjustedCount,
             refreshedAdjustedCount,
-            t0SnapshotCount: totalSyncedNow,
+            t0SnapshotCount: activeTradingCount,
+            activeTradingCount,
+            skippedZeroVolCount,
+            bulkBoardMs,
+            syncStrategy,
             batchIndex,
             totalBatches,
             currentBatchSymbols: batchSymbols,
@@ -647,31 +955,30 @@ export async function syncRealMarketDataFromVNDirect(
         }
       }
 
-      // Chạy pool 6 worker song song trong từng lô 45 mã (khớp chuẩn 6 kết nối/host của trình duyệt)
-      // để có thể TẠM DỪNG TỨC THÌ (< 100ms) ngay khi Biểu đồ ưu tiên tải 1 mã và TỰ ĐỘNG CHẠY TIẾP ngay khi Biểu đồ tải xong!
+      // Pool 10 worker tốc độ cao (retry=2, timeout=1.6-1.8s), tạm dừng tức thì khi Biểu đồ ưu tiên tải 1 mã
       let nextSymIdx = 0;
-      const BATCH_WORKER_CONCURRENCY = 6;
+      const BATCH_WORKER_CONCURRENCY = 10;
       const processOneSymbol = async (sym: string): Promise<void> => {
         if (opts.shouldAbort && opts.shouldAbort()) return;
 
-        // Nhường quyền ưu tiên nếu Biểu đồ vừa kích hoạt tải mã mới giữa chừng trong lô
         if (isChartPriorityActive()) {
           if (opts.onBatchProgress) {
             const totalSyncedNow = cacheHitCount + refreshedAdjustedCount;
-            const processedNow = Math.max(
-              totalSyncedNow,
-              sortedSymbols.length - totalToProcess + b + nextSymIdx
-            );
+            const processedNow = Math.min(totalTargetCount, baseAlreadyDone + b + nextSymIdx);
             opts.onBatchProgress({
-              processed: Math.min(sortedSymbols.length, processedNow),
-              totalTarget: sortedSymbols.length,
+              processed: processedNow,
+              totalTarget: totalTargetCount,
               totalUniverse,
               liveUpdatedCount: totalSyncedNow,
               fallbackCount: Math.max(0, processedNow - totalSyncedNow),
               cacheHitCount,
               invalidatedCount: refreshedAdjustedCount,
               refreshedAdjustedCount,
-              t0SnapshotCount: totalSyncedNow,
+              t0SnapshotCount: activeTradingCount,
+              activeTradingCount,
+              skippedZeroVolCount,
+              bulkBoardMs,
+              syncStrategy,
               batchIndex,
               totalBatches,
               currentBatchSymbols: batchSymbols,
@@ -688,167 +995,40 @@ export async function syncRealMarketDataFromVNDirect(
 
         const stock = stockBySymbol.get(sym)!;
         const prevCache = cacheMap.get(sym);
+        const liveT0Quote = bulkT0QuoteBySymbol.get(sym);
 
-        // Nếu mã này VỪA ĐƯỢC Biểu đồ ưu tiên tải dữ liệu Realtime mới nhất trong vòng 90 giây qua -> tái sử dụng luôn, không gọi trùng!
-        if (wasRecentlySyncedByChart(sym, 90_000) && prevCache && !prevCache.isBaselineSeed && prevCache.pendingT0) {
+        // Nếu mã này VỪA ĐƯỢC Biểu đồ ưu tiên tải dữ liệu Realtime trong vòng 90 giây qua -> tái sử dụng luôn!
+        if (
+          wasRecentlySyncedByChart(sym, 90_000) &&
+          prevCache &&
+          !prevCache.isBaselineSeed &&
+          prevCache.pendingT0
+        ) {
           cacheHitCount++;
           exchangeDone[stock.exchange]++;
           return;
         }
 
-        if (!prevCache || prevCache.candles.length < 20) {
+        // Nếu mã bị đánh dấu chia tách/cổ tức từ Bảng giá 3 sàn HOẶC chưa có lịch sử tối thiểu -> tải thẳng 250 phiên đã điều chỉnh!
+        if (adjustedRefreshSet.has(sym) || !prevCache || prevCache.candles.length < 20) {
           const fullCandles = await fetchVNDirectDChartCandles(
             sym,
             fromSec380d,
             toSec,
-            timeoutMs,
-            20
+            fastTimeoutMs + 400,
+            20,
+            2
           );
-            if (fullCandles && fullCandles.length >= 20) {
-              const { item: newItem, latestDate } = buildDeltaCacheItemFromCandles(
-                sym,
-                stock.exchange,
-                fullCandles
-              );
-              if (latestDate > lastTradingDate) {
-                lastTradingDate = latestDate;
-              }
-              batchCacheToSave.push(newItem);
-              refreshedAdjustedCount++;
-              exchangeDone[stock.exchange]++;
-            } else {
-              exchangeDone[stock.exchange]++;
-            }
-            return;
-          }
-
-          // Dữ liệu quá khứ (<= T-1) đã chốt tới anchorDate (lastSyncDate).
-          // Ta chỉ lấy cửa sổ ngắn từ anchorDate - 4 ngày đến thời điểm hiện tại để:
-          // 1) Kiểm tra giá tại điểm nối anchorDate (T-1) xem có điều chỉnh giá không
-          // 2) Nối thêm ngày mới (nếu thiếu ngày) HOẶC cập nhật giá Close & Volume mới nhất của cây nến T0 hôm nay!
-          const anchorDate = prevCache.lastSyncDate || EMBEDDED_BASELINE_DATE;
-          const anchorSec = dateStrToUnixSec(anchorDate);
-          const deltaFromSec = Math.max(
-            fromSec380d,
-            Math.min(toSec - 7 * 86400, anchorSec - 4 * 86400)
-          );
-
-          const missingOrT0Candles = await fetchVNDirectDChartCandles(
-            sym,
-            deltaFromSec,
-            toSec,
-            timeoutMs,
-            1
-          );
-
-          if (!missingOrT0Candles || missingOrT0Candles.length === 0) {
-            exchangeDone[stock.exchange]++;
-            return;
-          }
-
-          let junctionCandle: DeltaHistoricalCandle | undefined;
-          for (const c of missingOrT0Candles) {
-            if (c.date <= anchorDate) {
-              junctionCandle = c;
-            } else {
-              break;
-            }
-          }
-
-          const cachedAnchorRef =
-            stock.exchange === 'UPCOM'
-              ? prevCache.lastAvgPrice || prevCache.lastClose
-              : prevCache.lastClose;
-          const vndAnchorRef = junctionCandle
-            ? stock.exchange === 'UPCOM'
-              ? junctionCandle.average || junctionCandle.close
-              : junctionCandle.close
-            : cachedAnchorRef;
-
-          const junctionDiff = Math.abs(vndAnchorRef - cachedAnchorRef);
-          const prevEffectiveDate = getItemEffectiveDate(prevCache);
-          const oldDisplayedPrice = prevCache.pendingT0?.close || prevCache.lastClose;
-
-          // Nếu tại ngày điểm nối T-1 (anchorDate), giá của VNDirect lệch <= 0.05 so với Cache cũ:
-          // -> Lịch sử quá khứ <= T-1 hoàn toàn chính xác, giữ nguyên 100%, chỉ nối ngày thiếu & cập nhật nến T0!
-          if (junctionDiff <= 0.05) {
-            const candleMap = new Map<string, DeltaHistoricalCandle>();
-            for (const c of prevCache.candles) {
-              candleMap.set(c.date, c);
-            }
-            let addedCount = 0;
-            for (const c of missingOrT0Candles) {
-              if (!candleMap.has(c.date) && c.date > prevEffectiveDate) {
-                addedCount++;
-              }
-              candleMap.set(c.date, c);
-            }
-
-            const mergedCandles = Array.from(candleMap.values()).sort((a, b) =>
-              a.date.localeCompare(b.date)
-            );
-            const { item: updatedItem, latestDate } = buildDeltaCacheItemFromCandles(
-              sym,
-              stock.exchange,
-              mergedCandles
-            );
-
-            if (latestDate > lastTradingDate) {
-              lastTradingDate = latestDate;
-            }
-
-            batchCacheToSave.push(updatedItem);
-            cacheHitCount++;
-            exchangeDone[stock.exchange]++;
-
-            const pT0 = updatedItem.pendingT0!;
-            const logStatus: SyncLogItem['status'] =
-              freshness.updateReason === 'EOD_FINAL_CLOSE_CHECK'
-                ? 'EOD_FINAL_LOCK'
-                : prevEffectiveDate === latestDate && !prevCache.isBaselineSeed
-                ? 'INTRADAY_T0_REFRESH'
-                : 'T0_CACHE_HIT';
-
-            recentLogs.unshift({
-              symbol: sym,
-              exchange: stock.exchange,
-              oldPrice: oldDisplayedPrice,
-              newPrice: pT0.close,
-              basicPrice: pT0.basicPrice ?? updatedItem.lastClose,
-              cachedRefPrice: cachedAnchorRef,
-              refDiff: Math.round(junctionDiff * 1000) / 1000,
-              changePct: pT0.changePct ?? 0,
-              totalVolume: pT0.volume,
-              totalValue: pT0.totalValueB ?? 0,
-              barsCount: updatedItem.candles.length + 1,
-              missingCandlesAdded: addedCount,
-              fromCacheDate: prevCache.isBaselineSeed ? anchorDate : prevEffectiveDate,
-              toLatestDate: latestDate,
-              status: logStatus,
-              timestamp: batchTime
-            });
-            return;
-          }
-
-          // Nếu chênh lệch > 0.05 tại điểm nối -> Mã có điều chỉnh giá (chia cổ tức/tách CP) -> Tải lại 250 phiên lịch sử đã điều chỉnh!
-          const fullAdjustedCandles = await fetchVNDirectDChartCandles(
-            sym,
-            fromSec380d,
-            toSec,
-            timeoutMs,
-            20
-          );
-
-          if (fullAdjustedCandles && fullAdjustedCandles.length >= 20) {
+          if (fullCandles && fullCandles.length >= 20) {
             const { item: newItem, latestDate } = buildDeltaCacheItemFromCandles(
               sym,
               stock.exchange,
-              fullAdjustedCandles
+              fullCandles,
+              liveT0Quote
             );
             if (latestDate > lastTradingDate) {
               lastTradingDate = latestDate;
             }
-
             batchCacheToSave.push(newItem);
             refreshedAdjustedCount++;
             exchangeDone[stock.exchange]++;
@@ -857,17 +1037,18 @@ export async function syncRealMarketDataFromVNDirect(
             recentLogs.unshift({
               symbol: sym,
               exchange: stock.exchange,
-              oldPrice: oldDisplayedPrice,
+              oldPrice: prevCache?.pendingT0?.close || prevCache?.lastClose || stock.price,
               newPrice: pT0.close,
               basicPrice: pT0.basicPrice ?? newItem.lastClose,
-              cachedRefPrice: cachedAnchorRef,
-              refDiff: Math.round(junctionDiff * 100) / 100,
+              cachedRefPrice:
+                stock.exchange === 'UPCOM' ? prevCache?.lastAvgPrice : prevCache?.lastClose,
+              refDiff: liveT0Quote && prevCache ? Math.round(Math.abs(liveT0Quote.basicPrice - prevCache.lastClose) * 100) / 100 : 0,
               changePct: pT0.changePct ?? 0,
               totalVolume: pT0.volume,
               totalValue: pT0.totalValueB ?? 0,
               barsCount: newItem.candles.length + 1,
-              missingCandlesAdded: fullAdjustedCandles.length,
-              fromCacheDate: anchorDate,
+              missingCandlesAdded: fullCandles.length,
+              fromCacheDate: prevCache?.lastSyncDate || EMBEDDED_BASELINE_DATE,
               toLatestDate: latestDate,
               status: 'ADJUSTED_REFRESH',
               timestamp: batchTime
@@ -875,6 +1056,161 @@ export async function syncRealMarketDataFromVNDirect(
           } else {
             exchangeDone[stock.exchange]++;
           }
+          return;
+        }
+
+        // Chỉ tải cửa sổ ngắn phần ngày còn thiếu từ anchorDate - 4 ngày đến hiện tại
+        const anchorDate = prevCache.lastSyncDate || EMBEDDED_BASELINE_DATE;
+        const anchorSec = dateStrToUnixSec(anchorDate);
+        const deltaFromSec = Math.max(
+          fromSec380d,
+          Math.min(toSec - 7 * 86400, anchorSec - 4 * 86400)
+        );
+
+        const missingOrT0Candles = await fetchVNDirectDChartCandles(
+          sym,
+          deltaFromSec,
+          toSec,
+          fastTimeoutMs,
+          1,
+          2
+        );
+
+        if (!missingOrT0Candles || missingOrT0Candles.length === 0) {
+          exchangeDone[stock.exchange]++;
+          return;
+        }
+
+        let junctionCandle: DeltaHistoricalCandle | undefined;
+        for (const c of missingOrT0Candles) {
+          if (c.date <= anchorDate) {
+            junctionCandle = c;
+          } else {
+            break;
+          }
+        }
+
+        const cachedAnchorRef =
+          stock.exchange === 'UPCOM'
+            ? prevCache.lastAvgPrice || prevCache.lastClose
+            : prevCache.lastClose;
+        const vndAnchorRef = junctionCandle
+          ? stock.exchange === 'UPCOM'
+            ? junctionCandle.average || junctionCandle.close
+            : junctionCandle.close
+          : cachedAnchorRef;
+
+        const junctionDiff = Math.abs(vndAnchorRef - cachedAnchorRef);
+        const prevEffectiveDate = getItemEffectiveDate(prevCache);
+        const oldDisplayedPrice = prevCache.pendingT0?.close || prevCache.lastClose;
+
+        if (junctionDiff <= 0.05) {
+          const candleMap = new Map<string, DeltaHistoricalCandle>();
+          for (const c of prevCache.candles) {
+            candleMap.set(c.date, c);
+          }
+          let addedCount = 0;
+          for (const c of missingOrT0Candles) {
+            if (!candleMap.has(c.date) && c.date > prevEffectiveDate) {
+              addedCount++;
+            }
+            candleMap.set(c.date, c);
+          }
+
+          const mergedCandles = Array.from(candleMap.values()).sort((a, b) =>
+            a.date.localeCompare(b.date)
+          );
+          const { item: updatedItem, latestDate } = buildDeltaCacheItemFromCandles(
+            sym,
+            stock.exchange,
+            mergedCandles,
+            liveT0Quote
+          );
+
+          if (latestDate > lastTradingDate) {
+            lastTradingDate = latestDate;
+          }
+
+          batchCacheToSave.push(updatedItem);
+          cacheHitCount++;
+          exchangeDone[stock.exchange]++;
+
+          const pT0 = updatedItem.pendingT0!;
+          const logStatus: SyncLogItem['status'] =
+            freshness.updateReason === 'EOD_FINAL_CLOSE_CHECK'
+              ? 'EOD_FINAL_LOCK'
+              : prevEffectiveDate === latestDate && !prevCache.isBaselineSeed
+              ? 'INTRADAY_T0_REFRESH'
+              : 'T0_CACHE_HIT';
+
+          recentLogs.unshift({
+            symbol: sym,
+            exchange: stock.exchange,
+            oldPrice: oldDisplayedPrice,
+            newPrice: pT0.close,
+            basicPrice: pT0.basicPrice ?? updatedItem.lastClose,
+            cachedRefPrice: cachedAnchorRef,
+            refDiff: Math.round(junctionDiff * 1000) / 1000,
+            changePct: pT0.changePct ?? 0,
+            totalVolume: pT0.volume,
+            totalValue: pT0.totalValueB ?? 0,
+            barsCount: updatedItem.candles.length + 1,
+            missingCandlesAdded: addedCount,
+            fromCacheDate: prevCache.isBaselineSeed ? anchorDate : prevEffectiveDate,
+            toLatestDate: latestDate,
+            status: logStatus,
+            timestamp: batchTime
+          });
+          return;
+        }
+
+        // Chênh lệch điểm nối > 0.05 -> Tải lại 250 phiên lịch sử đã điều chỉnh cho riêng mã này
+        const fullAdjustedCandles = await fetchVNDirectDChartCandles(
+          sym,
+          fromSec380d,
+          toSec,
+          fastTimeoutMs + 400,
+          20,
+          2
+        );
+
+        if (fullAdjustedCandles && fullAdjustedCandles.length >= 20) {
+          const { item: newItem, latestDate } = buildDeltaCacheItemFromCandles(
+            sym,
+            stock.exchange,
+            fullAdjustedCandles,
+            liveT0Quote
+          );
+          if (latestDate > lastTradingDate) {
+            lastTradingDate = latestDate;
+          }
+
+          batchCacheToSave.push(newItem);
+          refreshedAdjustedCount++;
+          exchangeDone[stock.exchange]++;
+
+          const pT0 = newItem.pendingT0!;
+          recentLogs.unshift({
+            symbol: sym,
+            exchange: stock.exchange,
+            oldPrice: oldDisplayedPrice,
+            newPrice: pT0.close,
+            basicPrice: pT0.basicPrice ?? newItem.lastClose,
+            cachedRefPrice: cachedAnchorRef,
+            refDiff: Math.round(junctionDiff * 100) / 100,
+            changePct: pT0.changePct ?? 0,
+            totalVolume: pT0.volume,
+            totalValue: pT0.totalValueB ?? 0,
+            barsCount: newItem.candles.length + 1,
+            missingCandlesAdded: fullAdjustedCandles.length,
+            fromCacheDate: anchorDate,
+            toLatestDate: latestDate,
+            status: 'ADJUSTED_REFRESH',
+            timestamp: batchTime
+          });
+        } else {
+          exchangeDone[stock.exchange]++;
+        }
       };
 
       const workerCount = Math.min(BATCH_WORKER_CONCURRENCY, batchSymbols.length);
@@ -895,46 +1231,52 @@ export async function syncRealMarketDataFromVNDirect(
 
       const processedInLoop = Math.min(totalToProcess, b + batchSymbols.length);
       const totalSyncedSoFar = cacheHitCount + refreshedAdjustedCount;
-      const progressProcessed = Math.max(
-        totalSyncedSoFar,
-        sortedSymbols.length - totalToProcess + processedInLoop
-      );
+      const progressProcessed = Math.min(totalTargetCount, baseAlreadyDone + processedInLoop);
       const isLastBatch = processedInLoop >= totalToProcess;
 
       if (batchCacheToSave.length > 0) {
         setKnownLatestMarketDate(lastTradingDate);
-        // Nếu đồng bộ sau 15:05 chiều (buổi tối / sau phiên ATC) và đã hoàn tất lô cuối cùng -> Khóa chốt giá đóng cửa cuối ngày!
         const shouldLockEod = clock.isAfterMarketClose && isLastBatch;
         await saveStockDeltaCachesBatch(batchCacheToSave, {
           lastSyncDate: lastTradingDate,
           liveHttpCount: totalSyncedSoFar,
           totalStocks: totalUniverse,
-          t0SnapshotCount: totalSyncedSoFar,
+          t0SnapshotCount: activeTradingCount || totalSyncedSoFar,
           invalidatedRefreshedCount: refreshedAdjustedCount,
           cacheHitCount,
           latestMarketDate: lastTradingDate,
           vnIndexClose: marketIndex?.vnIndexClose,
           vnIndexVolume: marketIndex?.vnIndexVolume,
-          isEndOfDayLocked: shouldLockEod
+          isEndOfDayLocked: shouldLockEod,
+          activeTradingCount,
+          skippedZeroVolCount,
+          bulkBoardMs
         });
       }
 
-      workingStocks = buildStocksFromRamDeltaCache(currentStocks);
+      workingStocks = buildStocksFromRamDeltaCache(
+        currentStocks,
+        bulkT0QuoteBySymbol.size > 0 ? bulkT0QuoteBySymbol : undefined
+      );
 
       if (opts.onProgress) {
-        opts.onProgress(progressProcessed, sortedSymbols.length);
+        opts.onProgress(progressProcessed, totalTargetCount);
       }
       if (opts.onBatchProgress) {
         opts.onBatchProgress({
           processed: progressProcessed,
-          totalTarget: sortedSymbols.length,
+          totalTarget: totalTargetCount,
           totalUniverse,
           liveUpdatedCount: totalSyncedSoFar,
           fallbackCount: Math.max(0, progressProcessed - totalSyncedSoFar),
           cacheHitCount,
           invalidatedCount: refreshedAdjustedCount,
           refreshedAdjustedCount,
-          t0SnapshotCount: totalSyncedSoFar,
+          t0SnapshotCount: activeTradingCount || totalSyncedSoFar,
+          activeTradingCount,
+          skippedZeroVolCount,
+          bulkBoardMs,
+          syncStrategy,
           batchIndex,
           totalBatches,
           currentBatchSymbols: batchSymbols,
@@ -951,10 +1293,13 @@ export async function syncRealMarketDataFromVNDirect(
           lastDate: lastTradingDate,
           liveHttpCount: totalSyncedSoFar,
           processed: progressProcessed,
-          totalTarget: sortedSymbols.length,
-          t0SnapshotCount: totalSyncedSoFar,
+          totalTarget: totalTargetCount,
+          t0SnapshotCount: activeTradingCount || totalSyncedSoFar,
           cacheHitCount,
-          invalidatedRefreshedCount: refreshedAdjustedCount
+          invalidatedRefreshedCount: refreshedAdjustedCount,
+          activeTradingCount,
+          skippedZeroVolCount,
+          bulkBoardMs
         });
       }
     }
@@ -967,10 +1312,14 @@ export async function syncRealMarketDataFromVNDirect(
     stocks: workingStocks,
     successCount: workingStocks.length,
     liveHttpCount: totalLive,
-    fallbackCount: Math.max(0, totalUniverse - totalLive),
-    t0SnapshotCount: totalLive,
+    fallbackCount: Math.max(0, totalTargetCount - totalLive),
+    t0SnapshotCount: activeTradingCount || totalLive,
     cacheHitCount,
     invalidatedRefreshedCount: refreshedAdjustedCount,
+    activeTradingCount,
+    skippedZeroVolCount,
+    bulkBoardMs,
+    syncStrategy,
     lastDate: lastTradingDate,
     updateReason: freshness.updateReason,
     updateReasonText: freshness.updateReasonText,

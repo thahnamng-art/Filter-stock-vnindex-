@@ -175,3 +175,31 @@
      - **Cơ chế Preemptive Priority Lock (`beginChartPriority` / `waitForChartPriorityIdle`):** Ngay khi người dùng chuyển sang tab Biểu đồ, bấm chọn mã cổ phiếu, gõ mã khác trong ô tìm kiếm hoặc kéo tải thêm `+1 năm`, hệ thống lập tức bật cờ ưu tiên cho đúng 1 mã đó (đồng thời hủy ngay request cũ nếu người dùng gõ đổi mã liên tiếp).
      - **Tạm dừng tức thì luồng 36 lô (`BATCH_WORKER_CONCURRENCY = 6`):** Chuyển vòng lặp trong từng lô 45 mã từ `Promise.all` 45 request đồng thời sang 6 worker kiểm tra `waitForChartPriorityIdle` trước mỗi mã. Nhờ đó, luồng đồng bộ theo lô lập tức tạm dừng nhường 100% kết nối mạng cho đúng 1 mã biểu đồ load cực nhanh, và **tự động tiếp tục chạy ngay vị trí đang dở** ngay khi mã biểu đồ cập nhật xong (đồng thời bỏ qua không tải trùng mã vừa được biểu đồ cập nhật trong vòng 90 giây).
 
+### [2026-11-30] Kiến Trúc Đồng Bộ Siêu Tốc 3 Tầng Không Cần Server Riêng (Bulk Board 3 Request < 1s + Lọc Bỏ Mã Thanh Khoản 0 + Snapshot EOD Tĩnh GitHub Pages)
+- **Mục tiêu:** Giải quyết triệt để tình trạng đồng bộ 1.626 mã quá lâu mà vẫn chạy 100% độc lập trên cả **Web, GitHub Pages và Android APK** (không cần thuê hay vận hành server trung gian riêng).
+- **Giải pháp 3 tầng đã triển khai:**
+  1. **Tầng 1 — Bảng giá tổng hợp 3 sàn chỉ với 3 Request song song (`src/services/bulkBoardService.ts` & `src/data/mockVietnamStocks.ts`):**
+     - Gọi song song 3 cổng `banggia.cafef.vn/stockhandler.ashx?center={1|2|9}` (`HOSE`, `HNX`, `UPCOM`, hỗ trợ sẵn `Access-Control-Allow-Origin: *`, tổng thời gian `~0.5 giây`).
+     - **Lọc bỏ hoàn toàn nhóm mã thanh khoản = 0 (`volume <= 0`):** Tự động loại bỏ ~900+ mã không có giao dịch trong phiên (chủ yếu trên UPCoM), chỉ xử lý ~650–720 mã có khớp lệnh thực tế.
+     - **Ghép thẳng cây nến `T0` siêu tốc (`< 1 giây`):** Với mọi mã có giao dịch đã có lịch sử chốt tới `T-1` (`countTradingDaysBetween <= 1`, tự động cuộn `pendingT0` của phiên trước sang `candles` khi sang ngày giao dịch mới) và giá tham chiếu `basicPrice` khớp giá chốt `T-1` (`|Δ| <= 0.05`), hệ thống ghép trực tiếp `pendingT0` vào RAM + IndexedDB mà **không cần gọi thêm bất kỳ request `dchart-api` lẻ nào**!
+     - **Phát hiện chia cổ tức/tách CP tức thì:** Nếu `|basicPrice - cachedRef| > 0.05`, tự động đánh dấu mã đó để tải lại 250 phiên đã điều chỉnh.
+  2. **Tầng 2 — Tải bù chọn lọc 10 Worker tốc độ cao (`src/data/mockVietnamStocks.ts` & `src/services/marketCacheStorage.ts`):**
+     - Chỉ chạy `dchart-api` cho riêng nhóm mã **có giao dịch (`volume > 0`)** còn thiếu `>= 2` phiên lịch sử quá khứ hoặc bị chia tách, tăng lên **10 worker song song** với retry nhanh (`retries = 2`, timeout `1.6–1.8s`), vẫn giữ nguyên cơ chế tạm dừng tức thì nhường ưu tiên cho Biểu đồ Kỹ thuật (`syncPriorityCoordinator`).
+     - Điều chỉnh ngưỡng `expectedActiveThreshold` trong `inspectDeltaCacheFreshness` theo số mã có giao dịch thực tế (`activeTradingCount`) để tránh báo thiếu phủ khi đã chủ động bỏ qua ~930 mã thanh khoản 0.
+  3. **Tầng 3 — Snapshot EOD tĩnh miễn phí trên GitHub Pages (`scripts/generate-eod-snapshot.mjs` & `.github/workflows/update-eod-snapshot.yml`):**
+     - Workflow tự động chạy miễn phí lúc **15:30 giờ VN (Thứ 2–Thứ 6)** tạo file tĩnh `data/eod-snapshot.json` ngay trên nhánh `gh-pages` (không ghi đè web app hiện có). Khi mở máy mới hoặc nghỉ nhiều ngày, app tự nạp 1 file JSON duy nhất (`~0.4 giây`) rồi ghép bảng giá Tầng 1 realtime.
+  4. **Cập nhật hiển thị tiến trình (`src/components/SyncInspectorModal.tsx` & `src/App.tsx`):** Hiển thị thời gian tải bảng giá 3 sàn (`ms`), số mã có giao dịch (`Vol > 0`), số mã KL=0 đã bỏ qua, và cập nhật tài liệu quy tắc 3 tầng.
+
+### [2026-12-01] Bộ 3 Bộ Lọc Sẵn Banker Cắt Lên 25% / 50% / 75% & Tối Ưu Giao Diện Thao Tác Mobile
+- **1. Bổ sung thêm 2 Bộ lọc sẵn Banker cắt lên 50% & 75% (`src/App.tsx`):**
+  - Chuẩn hóa hàm `buildBankerPresetRules(25 | 50 | 75, targetDate)` tạo trọn bộ 3 mẫu lọc sẵn cùng bộ tiêu chí định lượng (GTGD 100–2000 Tỷ, Giá > SMA50 & SMA200, RS52w >= 70, RSI 14 >= 44.26, KL >= 100% TB10, 3 sàn HOSE/HNX/UPCoM), chỉ thay đổi ngưỡng `MCDX Banker CROSS_ABOVE`:
+    - **`Banker ▲25`** (`preset_banker_breakout`, xanh lá — Khởi phát)
+    - **`Banker ▲50`** (`preset_banker_50`, xanh ngọc — Kiểm soát)
+    - **`Banker ▲75`** (`preset_banker_75`, tím hồng — Bứt tốc)
+  - Hiển thị thanh chọn nhanh **3 cột lớn (`Banker ▲25` | `Banker ▲50` | `Banker ▲75`)** kèm **số mã đạt chuẩn trực tiếp (`N mã`)** ngay trên từng nút (tính tức thì `< 2ms` nhờ `WeakMap` cache). Chạm nút nào hệ thống lập tức chuyển bộ tiêu chí, đồng bộ ngày phiên mới nhất và lọc kết quả ngay.
+  - Khôi phục tự động các bộ lọc tùy chỉnh đã lưu trong `localStorage` (`PRESETS_STORAGE_KEY`) khi mở lại ứng dụng.
+- **2. Tối ưu Giao diện & Thao tác Chạm trên Mobile (`src/App.tsx`, `src/components/ScreenerTable.tsx`, `src/components/FilterCard.tsx`, `src/components/PresetManagerModal.tsx`):**
+  - **Loại bỏ Header kép trên điện thoại:** Ẩn thanh Top Bar Desktop trên màn hình nhỏ (`hidden md:flex`) để giao diện Mobile tràn khung `100dvh` mượt mà, tăng không gian hiển thị dữ liệu.
+  - **Vùng chạm chuẩn ngón tay (`>= 44px`):** Nâng kích thước nút trên App Bar (`Đồng bộ`, `Mẫu lọc`, `GitHub & APK`), thanh điều hướng đáy `h-16` có vạch báo tab gọn gàng, công tắc bật/tắt & nút xóa trong `FilterCard`, và bổ sung thanh hành động kép dưới đáy tab Bộ lọc (**`+ Tiêu chí`** + nút chính **`Xem N mã đạt chuẩn →`** chuyển thẳng sang danh sách kết quả).
+  - **Danh sách thẻ Kết quả tối ưu Mobile (`ScreenerTable` chế độ `isCompactMobile`):** Hiển thị dạng thẻ chạm dễ quét mắt (Mã CP, Sàn, Giá, % biến động, Banker tô màu theo mốc 25/50/75, GTGD, RS 52w, Đột biến KL), thanh sắp xếp nhanh 1 chạm, ô tìm kiếm có nút xóa nhanh `X`, và nút chuyển qua lại dạng Thẻ / Bảng.
+  - **Cải thiện Modal Bộ lọc mẫu (`PresetManagerModal`):** Bỏ `window.alert` (thay bằng thông báo lỗi inline), cho phép chạm trọn thẻ để áp dụng ngay bộ lọc.

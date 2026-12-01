@@ -79,6 +79,9 @@ export interface MarketCacheMeta {
   vnIndexClose?: number; // Giá Close của VNINDEX tại thời điểm đồng bộ Cache
   vnIndexVolume?: number; // Khối lượng của VNINDEX tại thời điểm đồng bộ Cache
   isEndOfDayLocked?: boolean; // Đã kiểm tra và khóa giá đóng cửa cuối ngày (sau 15:05 chiều / buổi tối) hay chưa
+  activeTradingCount?: number; // Số mã có giao dịch thực tế (volume > 0) trong phiên
+  skippedZeroVolCount?: number; // Số mã thanh khoản = 0 đã tự động bỏ qua
+  bulkBoardMs?: number; // Thời gian tải bảng giá tổng hợp 3 sàn (ms)
 }
 
 export type DeltaSyncUpdateReason =
@@ -198,6 +201,37 @@ export function dateStrToUnixSec(dateStr: string): number {
     return Math.floor(Date.now() / 1000) - 12 * 86400;
   }
   return Math.floor(ms / 1000);
+}
+
+/**
+ * Đếm số phiên giao dịch (bỏ qua Thứ 7 & Chủ Nhật) nằm giữa fromDateStr (không tính) và toDateStr (có tính).
+ * Ví dụ: Thứ 6 -> Thứ 2 = 1 phiên (chính là T-1 -> T0, không bị thiếu ngày quá khứ!).
+ */
+export function countTradingDaysBetween(fromDateStr: string, toDateStr: string): number {
+  if (
+    !fromDateStr ||
+    !toDateStr ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(fromDateStr) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(toDateStr)
+  ) {
+    return 99;
+  }
+  if (toDateStr <= fromDateStr) return 0;
+
+  const startMs = Date.parse(`${fromDateStr}T00:00:00Z`);
+  const endMs = Date.parse(`${toDateStr}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return 99;
+
+  const cursor = new Date(startMs);
+  let tradingDays = 0;
+  while (cursor.getTime() < endMs && tradingDays < 300) {
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+    const dow = cursor.getUTCDay();
+    if (dow !== 0 && dow !== 6) {
+      tradingDays++;
+    }
+  }
+  return tradingDays;
 }
 
 /**
@@ -417,20 +451,25 @@ export function inspectDeltaCacheFreshness(
     liveVnIndexClose ?? cachedVnIndexClose ?? '1,743.07'
   })`;
 
+  // Khi bỏ qua nhóm mã thanh khoản bằng 0 (~930 mã), số mã hoạt động cần có dữ liệu mới là ~500-750 mã
+  const expectedActiveThreshold = meta?.activeTradingCount
+    ? Math.max(220, Math.floor(meta.activeTradingCount * 0.85))
+    : Math.min(450, Math.floor(totalChecked * 0.3));
+
   const isCoverageIncomplete =
-    realSyncedCount < Math.floor(totalChecked * 0.85) ||
-    upToDateTodayCount < Math.floor(totalChecked * 0.8);
+    realSyncedCount < expectedActiveThreshold ||
+    upToDateTodayCount < Math.floor(expectedActiveThreshold * 0.9);
 
   if (realSyncedCount === 0 || isCoverageIncomplete) {
     if (effectiveLatestCacheDate < todayTradingDate) {
       updateReason = 'MISSING_DAYS';
-      updateReasonText = `Cache đang ở phiên ${effectiveLatestCacheDate} — Cần tải nối tiếp ${Math.max(
+      updateReasonText = `Cache đang ở phiên ${effectiveLatestCacheDate} — Cần cập nhật ${Math.max(
         1,
         missingDaysEstimate
-      )} ngày còn thiếu tới ${todayTradingDate}`;
+      )} ngày tới ${todayTradingDate}`;
     } else {
       updateReason = 'SEED_UNINITIALIZED';
-      updateReasonText = `Đang hoàn tất đồng bộ đủ ${totalChecked.toLocaleString()} mã cho phiên ${todayTradingDate}`;
+      updateReasonText = `Cần hoàn tất cập nhật nhóm mã có giao dịch cho phiên ${todayTradingDate}`;
     }
   } else if (effectiveLatestCacheDate < todayTradingDate) {
     updateReason = 'MISSING_DAYS';
@@ -631,6 +670,9 @@ export async function saveStockDeltaCachesBatch(
     vnIndexClose?: number;
     vnIndexVolume?: number;
     isEndOfDayLocked?: boolean;
+    activeTradingCount?: number;
+    skippedZeroVolCount?: number;
+    bulkBoardMs?: number;
   }
 ): Promise<MarketCacheMeta | null> {
   const realItemsToPersist: StockDeltaCacheItem[] = [];
@@ -675,7 +717,10 @@ export async function saveStockDeltaCachesBatch(
       isEndOfDayLocked:
         metaSummary.isEndOfDayLocked !== undefined
           ? metaSummary.isEndOfDayLocked
-          : prevMeta?.isEndOfDayLocked
+          : prevMeta?.isEndOfDayLocked,
+      activeTradingCount: metaSummary.activeTradingCount ?? prevMeta?.activeTradingCount,
+      skippedZeroVolCount: metaSummary.skippedZeroVolCount ?? prevMeta?.skippedZeroVolCount,
+      bulkBoardMs: metaSummary.bulkBoardMs ?? prevMeta?.bulkBoardMs
     };
     saveQuickCacheMeta(savedMeta);
   }

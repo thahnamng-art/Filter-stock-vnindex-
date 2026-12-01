@@ -1,0 +1,63 @@
+name: Update Daily EOD Market Snapshot (GitHub Pages)
+
+on:
+  schedule:
+    # 08:30 UTC = 15:30 giờ Việt Nam (Thứ 2 - Thứ 6, ngay sau khi chốt phiên ATC)
+    - cron: '30 8 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "eod-snapshot"
+  cancel-in-progress: false
+
+jobs:
+  update-eod-snapshot:
+    name: Generate & Publish Static EOD Snapshot to gh-pages
+    runs-on: ubuntu-24.04
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: 1. Checkout script from main branch (Native Git)
+        run: |
+          git init .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout -f FETCH_HEAD
+
+      - name: 2. Generate static EOD snapshot JSON (Active symbols with volume > 0)
+        run: |
+          node -v
+          node scripts/generate-eod-snapshot.mjs
+          ls -lh public/data/eod-snapshot.json
+
+      - name: 3. Publish data/eod-snapshot.json to gh-pages without wiping web app
+        run: |
+          REPO_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          mkdir -p /tmp/gh-pages-sync
+          cd /tmp/gh-pages-sync
+          git init .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads "$REPO_URL" gh-pages >/dev/null 2>&1; then
+            git fetch --depth=1 "$REPO_URL" gh-pages
+            git checkout -B gh-pages FETCH_HEAD
+          else
+            git checkout --orphan gh-pages
+          fi
+
+          mkdir -p data
+          cp "${GITHUB_WORKSPACE}/public/data/eod-snapshot.json" data/eod-snapshot.json
+          touch .nojekyll
+          git add data/eod-snapshot.json .nojekyll
+
+          if git diff --cached --quiet; then
+            echo "Snapshot unchanged; skipping commit."
+          else
+            git commit -m "chore(data): update daily EOD market snapshot ($(date -u +'%Y-%m-%d'))"
+            git push "$REPO_URL" gh-pages:gh-pages
+            echo "Published data/eod-snapshot.json to gh-pages successfully!"
+          fi

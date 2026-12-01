@@ -195,7 +195,7 @@ export const SyncInspectorModal: React.FC<SyncInspectorModalProps> = ({
                 className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-purple-900/30 transition-colors whitespace-nowrap shrink-0"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
-                <span>Chạy Cập Nhật Realtime (36 Lô)</span>
+                <span>Cập Nhật Siêu Tốc (3 Sàn + Vol&gt;0)</span>
               </button>
             )}
           </div>
@@ -209,8 +209,8 @@ export const SyncInspectorModal: React.FC<SyncInspectorModalProps> = ({
               <div className="flex flex-wrap items-center gap-1">
                 {(
                   [
-                    { id: 'DELTA_ADJUSTED', label: 'Realtime T0 + Bù ngày thiếu (36 lô · 45 mã/lô)' },
-                    { id: 'FAST_200', label: 'Nhanh Top 200 mã thanh khoản cao (5 lô)' },
+                    { id: 'DELTA_ADJUSTED', label: 'Siêu tốc 3 Tầng (Bảng giá 3 sàn + chỉ mã Vol>0)' },
+                    { id: 'FAST_200', label: 'Nhanh Top 200 mã thanh khoản cao' },
                     { id: 'BY_EXCHANGE', label: 'Theo sàn chọn' }
                   ] as const
                 ).map((m) => (
@@ -260,10 +260,31 @@ export const SyncInspectorModal: React.FC<SyncInspectorModalProps> = ({
               <div className="flex flex-wrap items-center justify-between text-[11px] tabular-nums text-slate-300 gap-2">
                 <span className="flex flex-wrap items-center gap-1.5">
                   <span>
-                    Lô <strong>{batchProgress.batchIndex}</strong>/{batchProgress.totalBatches} (45 mã/lô) · Đã xử lý{' '}
-                    <strong className="text-purple-300">{batchProgress.processed.toLocaleString()}</strong> /{' '}
-                    {batchProgress.totalTarget.toLocaleString()} mã
+                    {batchProgress.syncStrategy === 'BULK_BOARD_INSTANT' ? (
+                      <>
+                        <strong className="text-emerald-400">Tầng 1 Siêu tốc (3 Request)</strong> ·{' '}
+                        <strong className="text-cyan-300">
+                          {batchProgress.bulkBoardMs ? `${batchProgress.bulkBoardMs}ms` : '< 1s'}
+                        </strong>{' '}
+                        · Đã cập nhật{' '}
+                        <strong className="text-purple-300">
+                          {batchProgress.processed.toLocaleString()}
+                        </strong>{' '}
+                        mã có GD
+                      </>
+                    ) : (
+                      <>
+                        Lô <strong>{batchProgress.batchIndex}</strong>/{batchProgress.totalBatches} (10 worker) · Đã xử
+                        lý <strong className="text-purple-300">{batchProgress.processed.toLocaleString()}</strong> /{' '}
+                        {batchProgress.totalTarget.toLocaleString()} mã có GD
+                      </>
+                    )}
                   </span>
+                  {batchProgress.skippedZeroVolCount !== undefined && batchProgress.skippedZeroVolCount > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700 text-slate-300 text-[10px]">
+                      Bỏ qua {batchProgress.skippedZeroVolCount.toLocaleString()} mã KL=0
+                    </span>
+                  )}
                   {batchProgress.pausedForChartSymbol && (
                     <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-semibold">
                       Đang nhường ưu tiên Biểu đồ: {batchProgress.pausedForChartSymbol} (tự chạy tiếp sau khi xong)
@@ -271,10 +292,10 @@ export const SyncInspectorModal: React.FC<SyncInspectorModalProps> = ({
                   )}
                 </span>
                 <span>
-                  Nối tiếp &amp; Cập nhật T0:{' '}
-                  <strong className="text-emerald-400">{batchProgress.cacheHitCount || 0}</strong> · Tải lại do điều
-                  chỉnh giá: <strong className="text-amber-300">{batchProgress.refreshedAdjustedCount || 0}</strong> (
-                  {progressPct}%)
+                  Ghép T0 &amp; Cache:{' '}
+                  <strong className="text-emerald-400">{batchProgress.cacheHitCount || 0}</strong> · Chia tách:{' '}
+                  <strong className="text-amber-300">{batchProgress.refreshedAdjustedCount || 0}</strong> ({progressPct}
+                  %)
                 </span>
               </div>
               <div className="w-full h-2 bg-[#1a2334] rounded-full overflow-hidden">
@@ -295,101 +316,103 @@ export const SyncInspectorModal: React.FC<SyncInspectorModalProps> = ({
               <div className="p-4 rounded-2xl bg-[#151c29] border border-[#222d40] space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Database className="w-4 h-4 text-purple-400 shrink-0" />
+                    <Cpu className="w-4 h-4 text-emerald-400 shrink-0" />
                     <h4 className="font-bold text-slate-100 text-sm">
-                      01. Dữ Liệu Quá Khứ Đã Chốt (Từ T-1 Trở Về Trước) &rarr; Khóa Cố Định Trong IndexedDB
+                      01. Tầng 1 Siêu Tốc: 3 Request Bảng Giá Tổng Hợp (HOSE + HNX + UPCoM &lt; 0.8 giây)
                     </h4>
                   </div>
-                  <span className="text-[11px] text-slate-400 tabular-nums">~210–250 phiên/mã</span>
+                  <span className="text-[11px] text-emerald-400 font-semibold tabular-nums">
+                    Không cần server riêng
+                  </span>
                 </div>
                 <p className="text-slate-300 leading-relaxed">
-                  Các ngày giao dịch trong quá khứ (từ hôm qua <code className="text-purple-300">T-1</code> trở về
-                  trước) đã đóng cửa nên giá và khối lượng không thay đổi nữa. Hệ thống lưu cố định trong{' '}
-                  <code className="text-purple-300">IndexedDB (stock_delta_cache_v3)</code> và nạp thẳng lên RAM khi mở
-                  app (<code className="text-emerald-400">0ms</code>). Nếu nghỉ vài ngày mới mở app, hệ thống chỉ tải
-                  nối tiếp đúng những ngày còn thiếu.
+                  Thay vì gọi 1.626 request lẻ từng mã mỗi lần làm mới trong phiên, hệ thống chỉ gọi{' '}
+                  <strong className="text-white">3 request song song</strong> lấy toàn bộ bảng giá realtime của cả 3 sàn{' '}
+                  <code className="text-emerald-300">HOSE / HNX / UPCoM</code> (chạy thẳng trên Web, GitHub Pages và
+                  Android APK):
                 </p>
+                <ul className="list-disc list-inside text-slate-300 space-y-1 text-[11px]">
+                  <li>
+                    <strong>Lọc sạch mã thanh khoản = 0:</strong> Tự động loại bỏ ~900+ mã không phát sinh giao dịch
+                    trong phiên (<code className="text-amber-300">volume == 0</code>), chỉ đồng bộ ~650–720 mã có khớp
+                    lệnh thực tế.
+                  </li>
+                  <li>
+                    <strong>Ghép trực tiếp nến T0 &lt; 1 giây:</strong> Với mọi mã đã có lịch sử chốt tới{' '}
+                    <code>T-1</code> trong IndexedDB, cây nến <code>T0</code> được ghép thẳng lên RAM &amp; IndexedDB
+                    mà không cần gọi thêm bất kỳ API lịch sử nào!
+                  </li>
+                </ul>
               </div>
 
               {/* Step 2 */}
               <div className="p-4 rounded-2xl bg-[#151c29] border border-[#222d40] space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Clock className="w-4 h-4 text-cyan-400 shrink-0" />
+                    <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0" />
                     <h4 className="font-bold text-slate-100 text-sm">
-                      02. Dữ Liệu Phiên Hôm Nay (T0) &rarr; Đối Chiếu Ngày + Giá Close &amp; Volume + Chu Kỳ 5 Phút
+                      02. Tầng 2 Bù Ngày Thiếu &amp; Chia Tách (Chỉ Chạy Khi Thiếu &ge; 2 Phiên · 10 Worker)
                     </h4>
                   </div>
-                  <span className="text-[11px] text-slate-400 tabular-nums">5 phút check 1 lần · Realtime</span>
-                </div>
-                <p className="text-slate-300 leading-relaxed">
-                  Kể cả khi <code className="text-cyan-300">Cache Date == Ngày hôm nay</code>, hệ thống không bỏ qua mà
-                  luôn đối chiếu 3 chiều qua chỉ số <code className="text-cyan-300">VNINDEX</code> trực tiếp trên
-                  VNDirect:
-                </p>
-                <ul className="list-disc list-inside text-slate-300 space-y-1.5 text-[11px]">
-                  <li>
-                    <strong>Đối chiếu Giá Close &amp; Volume thực tế:</strong> Nếu{' '}
-                    <code className="text-amber-300">|VNINDEX Live Close - Cache Close| &ge; 0.01</code> hoặc{' '}
-                    <code className="text-amber-300">Live Volume &ne; Cache Volume</code> &rarr; Tự động làm mới cây nến{' '}
-                    <code>T0</code> ngay lập tức!
-                  </li>
-                  <li>
-                    <strong>Đối chiếu theo Giờ / Phút trong phiên (09:00 – 15:05):</strong> Trong giờ giao dịch, hệ thống
-                    tự động <strong className="text-white">5 phút check 1 lần</strong> (hoặc khi đã qua &ge; 5 phút từ
-                    lần cập nhật trước) để làm mới dữ liệu khớp lệnh <code>T0</code>.
-                  </li>
-                  <li>
-                    <strong>Kiểm tra chốt Giá Close cuối ngày khi mở app buổi tối (&gt; 15:05):</strong> Nếu bản Cache
-                    trong ngày được lưu trước 15:05 chiều (khi chưa kết thúc phiên ATC), khi mở app buổi tối hệ thống
-                    luôn đối chiếu lại Giá Close lần cuối để chốt cứng giá đóng cửa ATC cho toàn bộ 1.626 mã.
-                  </li>
-                </ul>
-              </div>
-
-              {/* Step 3 */}
-              <div className="p-4 rounded-2xl bg-[#151c29] border border-[#222d40] space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <h4 className="font-bold text-slate-100 text-sm">
-                      03. Tự Động Kiểm Tra Điều Chỉnh Giá Tại Điểm Nối T-1 (Cache Invalidation)
-                    </h4>
-                  </div>
-                  <span className="text-[11px] text-slate-400 tabular-nums">|Δ| &gt; 0.05 tại điểm nối</span>
+                  <span className="text-[11px] text-slate-400 tabular-nums">|Δ basicPrice| &gt; 0.05</span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                   <div className="p-3 rounded-xl bg-[#0e1420] border border-[#1f2a3c]">
-                    <span className="text-[11px] text-emerald-400 font-semibold block">Chênh lệch |Δ| ≤ 0.05 (99% mã)</span>
+                    <span className="text-[11px] text-emerald-400 font-semibold block">
+                      Khớp giá tham chiếu (|Δ| &le; 0.05)
+                    </span>
                     <p className="text-[11px] text-slate-300 mt-1">
-                      Không có sự kiện chia cổ tức/tách CP &rarr; Giữ nguyên 250 phiên quá khứ, chỉ cập nhật nến{' '}
-                      <code>T0</code> mới nhất!
+                      Không có sự kiện chia cổ tức/tách CP &rarr; Giữ nguyên 250 phiên quá khứ, ghép thẳng nến{' '}
+                      <code>T0</code> trong &lt; 1 giây!
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-[#0e1420] border border-[#1f2a3c]">
-                    <span className="text-[11px] text-amber-300 font-semibold block">Chênh lệch |Δ| &gt; 0.05 (Mã chia tách)</span>
+                    <span className="text-[11px] text-amber-300 font-semibold block">
+                      Lệch giá tham chiếu (|Δ| &gt; 0.05) hoặc thiếu &ge; 2 phiên
+                    </span>
                     <p className="text-[11px] text-slate-300 mt-1">
-                      Phát hiện điều chỉnh giá &rarr; Tự động tải lại full 250 phiên lịch sử đã điều chỉnh cho riêng mã đó!
+                      Chạy pool <strong>10 worker song song</strong> chỉ cho riêng mã có giao dịch (Vol &gt; 0) cần bù
+                      ngày hoặc tải lại 250 phiên điều chỉnh; luôn tạm dừng tức thì để nhường ưu tiên cho Biểu đồ khi bạn
+                      chọn mã.
                     </p>
                   </div>
                 </div>
+              </div>
+
+              {/* Step 3 */}
+              <div className="p-4 rounded-2xl bg-[#151c29] border border-[#222d40] space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Database className="w-4 h-4 text-purple-400 shrink-0" />
+                    <h4 className="font-bold text-slate-100 text-sm">
+                      03. Tầng 3 Snapshot EOD Tĩnh Miễn Phí (GitHub Pages CDN ~0.4 giây)
+                    </h4>
+                  </div>
+                  <span className="text-[11px] text-slate-400 tabular-nums">15:30 T2–T6 · Tự động</span>
+                </div>
+                <p className="text-slate-300 leading-relaxed">
+                  GitHub Actions chạy miễn phí lúc <code className="text-purple-300">15:30</code> hàng ngày tạo sẵn 1
+                  file tĩnh <code className="text-purple-300">data/eod-snapshot.json</code> trên chính GitHub Pages của
+                  bạn. Khi mở app trên máy mới hoặc sau nhiều ngày không dùng, app tải 1 file duy nhất để bù toàn bộ
+                  lịch sử gần nhất trong ~0.4 giây rồi ghép Tầng 1 realtime.
+                </p>
               </div>
 
               {/* Step 4 */}
               <div className="p-4 rounded-2xl bg-[#151c29] border border-[#222d40] space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Layers className="w-4 h-4 text-amber-400 shrink-0" />
+                    <Clock className="w-4 h-4 text-cyan-400 shrink-0" />
                     <h4 className="font-bold text-slate-100 text-sm">
-                      04. Bộ Lọc Filter Lọc Trực Tiếp Trên Dữ Liệu Realtime T0
+                      04. Xét Duyệt 3 Chiều Trong Phiên (5 Phút/Lần) &amp; Khóa Chốt Giá ATC Buổi Tối
                     </h4>
                   </div>
-                  <span className="text-[11px] text-slate-400 tabular-nums">36 Lô · Cập nhật cuốn chiếu</span>
+                  <span className="text-[11px] text-slate-400 tabular-nums">09:00–15:05 · Realtime</span>
                 </div>
                 <p className="text-slate-300 leading-relaxed">
-                  Ngay sau mỗi lô cập nhật (45 mã/lô), mảng <code className="text-purple-300">stocks</code> của bộ lọc
-                  Filter được làm mới trực tiếp từ RAM (<code className="text-slate-200">[...Lịch_Sử_T-1, Nến_Realtime_T0]</code>),
-                  đảm bảo bộ lọc luôn tính toán chỉ báo kỹ thuật và lọc trên dữ liệu mới nhất.
+                  Trong giờ giao dịch, hệ thống tự động đối chiếu <code className="text-cyan-300">Ngày + VNINDEX Close/Vol + Chu kỳ 5 phút</code>{' '}
+                  để cập nhật siêu tốc nến <code>T0</code> cho toàn bộ mã có giao dịch mà không cần tải lại quá khứ; buổi
+                  tối sau 15:05 tự đối chiếu lần cuối để khóa cứng giá đóng cửa ATC.
                 </p>
               </div>
             </div>
@@ -398,37 +421,33 @@ export const SyncInspectorModal: React.FC<SyncInspectorModalProps> = ({
             <div className="space-y-4">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div className="p-3 rounded-xl bg-[#151c29] border border-[#222d40]">
-                  <span className="text-[10px] text-slate-400 block">VNINDEX (Live vs Cache)</span>
-                  <span className="text-base font-bold text-white tabular-nums mt-0.5 block">
+                  <span className="text-[10px] text-slate-400 block">Bảng giá 3 Sàn (Tầng 1)</span>
+                  <span className="text-base font-bold text-cyan-300 tabular-nums mt-0.5 block">
+                    {batchProgress?.bulkBoardMs ? `${batchProgress.bulkBoardMs} ms` : '< 0.8s'}
+                  </span>
+                  <span className="text-[10px] text-slate-400 tabular-nums">
+                    VNINDEX:{' '}
                     {freshness.liveVnIndexClose
                       ? freshness.liveVnIndexClose.toFixed(2)
                       : freshness.cachedVnIndexClose
                       ? freshness.cachedVnIndexClose.toFixed(2)
                       : '1,743.07'}
                   </span>
-                  <span className="text-[10px] text-slate-400 tabular-nums">
-                    Cache Close:{' '}
-                    {freshness.cachedVnIndexClose ? freshness.cachedVnIndexClose.toFixed(2) : 'Chưa lưu'}
-                  </span>
                 </div>
                 <div className="p-3 rounded-xl bg-[#151c29] border border-[#222d40]">
-                  <span className="text-[10px] text-slate-400 block">Thời gian từ lần Sync trước</span>
-                  <span className="text-base font-bold text-cyan-300 tabular-nums mt-0.5 block">
-                    {freshness.elapsedMinutesSinceLastSync !== null
-                      ? `${freshness.elapsedMinutesSinceLastSync} phút`
-                      : 'Lần đầu'}
-                  </span>
-                  <span className="text-[10px] text-slate-400 tabular-nums">
-                    {freshness.isIntradaySession
-                      ? 'Trong phiên (09:00–15:05)'
-                      : freshness.isEndOfDayLocked
-                      ? 'Đã khóa chốt ATC cuối ngày'
-                      : 'Ngoài giờ giao dịch'}
-                  </span>
-                </div>
-                <div className="p-3 rounded-xl bg-[#151c29] border border-[#222d40]">
-                  <span className="text-[10px] text-slate-400 block">Cập nhật T0 &amp; Nối tiếp</span>
+                  <span className="text-[10px] text-slate-400 block">Có Giao Dịch (Vol &gt; 0)</span>
                   <span className="text-base font-bold text-emerald-400 tabular-nums mt-0.5 block">
+                    {(batchProgress?.activeTradingCount ?? freshness.realSyncedCount).toLocaleString()} mã
+                  </span>
+                  <span className="text-[10px] text-slate-400 tabular-nums">
+                    {batchProgress?.skippedZeroVolCount !== undefined
+                      ? `Đã bỏ qua ${batchProgress.skippedZeroVolCount.toLocaleString()} mã KL=0`
+                      : 'Tự bỏ qua mã KL=0'}
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-[#151c29] border border-[#222d40]">
+                  <span className="text-[10px] text-slate-400 block">Ghép T0 &amp; Nối tiếp</span>
+                  <span className="text-base font-bold text-purple-300 tabular-nums mt-0.5 block">
                     {batchProgress?.cacheHitCount
                       ? batchProgress.cacheHitCount.toLocaleString()
                       : freshness.realSyncedCount.toLocaleString()}{' '}
@@ -503,7 +522,12 @@ export const SyncInspectorModal: React.FC<SyncInspectorModalProps> = ({
                               {isUp ? `+${item.changePct}%` : `${item.changePct}%`}
                             </td>
                             <td className="py-2 px-3">
-                              {item.status === 'INTRADAY_T0_REFRESH' ? (
+                              {item.status === 'BULK_BOARD_T0' ? (
+                                <span className="text-emerald-400 font-medium flex items-center gap-1">
+                                  <Layers className="w-3 h-3" />
+                                  Ghép T0 Siêu tốc từ Bảng giá 3 sàn (|Δ|={item.refDiff ?? 0})
+                                </span>
+                              ) : item.status === 'INTRADAY_T0_REFRESH' ? (
                                 <span className="text-cyan-300 font-medium flex items-center gap-1">
                                   <Cpu className="w-3 h-3" />
                                   Cập nhật Realtime T0 trong phiên
@@ -530,8 +554,8 @@ export const SyncInspectorModal: React.FC<SyncInspectorModalProps> = ({
                       {logs.length === 0 && (
                         <tr>
                           <td colSpan={8} className="py-10 text-center text-slate-400">
-                            Nhấn nút <strong>Chạy Cập Nhật Realtime (36 Lô)</strong> ở góc trên để đối chiếu Giá Close
-                            &amp; làm mới nến T0 từ VNDirect.
+                            Nhấn nút <strong>Cập Nhật Siêu Tốc (3 Sàn + Vol&gt;0)</strong> ở góc trên để ghép bảng giá
+                            T0 siêu tốc &amp; bù ngày thiếu.
                           </td>
                         </tr>
                       )}

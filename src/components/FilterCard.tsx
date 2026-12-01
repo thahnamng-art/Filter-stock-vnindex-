@@ -151,22 +151,22 @@ export const FilterCard: React.FC<FilterCardProps> = ({
           onEdit(rule);
         }
       }}
-      className={`group relative rounded-xl border transition-all duration-150 px-3.5 py-2.5 mb-2 cursor-pointer select-none ${
+      className={`group relative rounded-2xl border transition-all duration-150 px-3.5 py-2.5 mb-2 min-h-[60px] flex items-center cursor-pointer select-none ${
         rule.enabled
-          ? 'bg-[#131926] border-[#232d40] hover:border-purple-500/60 hover:bg-[#171f30] active:scale-[0.99] shadow-sm'
-          : 'bg-[#0f141f]/60 border-[#1a2130] hover:border-slate-700 opacity-65'
+          ? 'bg-[#131926] border-[#232d40] hover:border-purple-500/60 hover:bg-[#171f30] active:scale-[0.99]'
+          : 'bg-[#0f141f]/60 border-[#1a2130] hover:border-slate-700 opacity-60'
       }`}
       title="Chạm vào thẻ để mở bảng chỉnh sửa thông số"
     >
-      <div className="flex items-center justify-between gap-2.5">
+      <div className="flex items-center justify-between gap-2 w-full">
         {/* Left: Icon & Read-Only Parameter Summary */}
-        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-          <div className="w-8 h-8 rounded-lg bg-[#1a2335] flex items-center justify-center shrink-0 border border-slate-800 group-hover:border-purple-700/50 transition-colors">
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          <div className="w-9 h-9 rounded-xl bg-[#1a2335] flex items-center justify-center shrink-0 border border-slate-800 group-hover:border-purple-700/50 transition-colors">
             {renderRuleIcon()}
           </div>
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              <h4 className="text-xs font-semibold text-slate-100 truncate group-hover:text-purple-200 transition-colors">
+            <div className="flex items-center gap-1">
+              <h4 className="text-[13px] font-semibold text-slate-100 truncate group-hover:text-purple-200 transition-colors">
                 {title}
               </h4>
               <ChevronRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-purple-400 group-hover:translate-x-0.5 transition-all shrink-0" />
@@ -177,37 +177,43 @@ export const FilterCard: React.FC<FilterCardProps> = ({
           </div>
         </div>
 
-        {/* Right: Actions (Switch & Delete X — stopPropagation so clicking them does not open Edit modal) */}
+        {/* Right: Ergonomic >=44px Touch Actions (Switch & Delete X) */}
         <div
-          className="flex items-center gap-2 shrink-0"
+          className="flex items-center gap-0.5 shrink-0 -mr-1.5"
           onClick={(e) => e.stopPropagation()}
         >
-          {/* Toggle Switch */}
+          {/* Toggle Switch inside 44x44px hitbox */}
           <button
             type="button"
             role="switch"
             aria-checked={rule.enabled}
+            aria-label={`Bật hoặc tắt tiêu chí ${title}`}
             onClick={() => onToggle(rule.id)}
-            className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-              rule.enabled ? 'bg-purple-600' : 'bg-slate-700'
-            }`}
+            className="min-h-[44px] min-w-[48px] flex items-center justify-center rounded-xl hover:bg-[#1c2538]/70 active:scale-95 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500"
             title={rule.enabled ? 'Đang bật — Nhấn để tắt' : 'Đang tắt — Nhấn để bật'}
           >
             <span
-              className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                rule.enabled ? 'translate-x-4' : 'translate-x-0'
+              className={`relative inline-flex h-6 w-10 shrink-0 rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                rule.enabled ? 'bg-purple-600' : 'bg-slate-700'
               }`}
-            />
+            >
+              <span
+                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md ring-0 transition duration-200 ease-in-out ${
+                  rule.enabled ? 'translate-x-4' : 'translate-x-0'
+                }`}
+              />
+            </span>
           </button>
 
-          {/* Delete X Button */}
+          {/* Delete X Button with 44px height */}
           <button
             type="button"
+            aria-label={`Xóa tiêu chí ${title}`}
             onClick={() => onDelete(rule.id)}
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-rose-400 hover:bg-[#1f283d] transition-colors"
+            className="min-h-[44px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:text-rose-400 hover:bg-[#1f283d] active:scale-95 transition-all"
             title="Xóa tiêu chí này"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
       </div>
